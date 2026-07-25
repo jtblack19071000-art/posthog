@@ -71,7 +71,7 @@ export const ActionsCreateBody = /* @__PURE__ */ zod
             .nullish()
             .describe('Name of the action (must be unique within the project).'),
         description: zod.string().optional().describe('Human-readable description of what this action represents.'),
-        tags: zod.array(zod.unknown()).optional(),
+        tags: zod.array(zod.json()).optional(),
         post_to_slack: zod
             .boolean()
             .optional()
@@ -514,7 +514,7 @@ export const ActionsPartialUpdateBody = /* @__PURE__ */ zod
             .nullish()
             .describe('Name of the action (must be unique within the project).'),
         description: zod.string().optional().describe('Human-readable description of what this action represents.'),
-        tags: zod.array(zod.unknown()).optional(),
+        tags: zod.array(zod.json()).optional(),
         post_to_slack: zod
             .boolean()
             .optional()

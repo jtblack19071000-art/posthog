@@ -62,7 +62,7 @@ export const ErrorTrackingAssignmentRulesCreateBody = /* @__PURE__ */ zod.object
             type: zod.enum(['AND', 'OR']),
             values: zod.array(
                 zod.union([
-                    zod.unknown(),
+                    zod.json(),
                     zod.object({
                         key: zod.string(),
                         label: zod.union([zod.string(), zod.null()]).optional(),
@@ -1227,7 +1227,7 @@ export const ErrorTrackingBypassRulesCreateBody = /* @__PURE__ */ zod.object({
             type: zod.enum(['AND', 'OR']),
             values: zod.array(
                 zod.union([
-                    zod.unknown(),
+                    zod.json(),
                     zod.object({
                         key: zod.string(),
                         label: zod.union([zod.string(), zod.null()]).optional(),
@@ -2363,7 +2363,7 @@ export const ErrorTrackingBypassRulesUpdateBody = /* @__PURE__ */ zod.object({
             type: zod.enum(['AND', 'OR']),
             values: zod.array(
                 zod.union([
-                    zod.unknown(),
+                    zod.json(),
                     zod.object({
                         key: zod.string(),
                         label: zod.union([zod.string(), zod.null()]).optional(),
@@ -3529,7 +3529,7 @@ export const ErrorTrackingGroupingRulesCreateBody = /* @__PURE__ */ zod.object({
             type: zod.enum(['AND', 'OR']),
             values: zod.array(
                 zod.union([
-                    zod.unknown(),
+                    zod.json(),
                     zod.object({
                         key: zod.string(),
                         label: zod.union([zod.string(), zod.null()]).optional(),
@@ -4685,7 +4685,7 @@ export const ErrorTrackingGroupingRulesUpdateBody = /* @__PURE__ */ zod.object({
                 type: zod.enum(['AND', 'OR']),
                 values: zod.array(
                     zod.union([
-                        zod.unknown(),
+                        zod.json(),
                         zod.object({
                             key: zod.string(),
                             label: zod.union([zod.string(), zod.null()]).optional(),
@@ -6434,7 +6434,7 @@ export const ErrorTrackingSuppressionRulesCreateBody = /* @__PURE__ */ zod.objec
             type: zod.enum(['AND', 'OR']),
             values: zod.array(
                 zod.union([
-                    zod.unknown(),
+                    zod.json(),
                     zod.object({
                         key: zod.string(),
                         label: zod.union([zod.string(), zod.null()]).optional(),
@@ -7581,7 +7581,7 @@ export const ErrorTrackingSuppressionRulesUpdateBody = /* @__PURE__ */ zod.objec
             type: zod.enum(['AND', 'OR']),
             values: zod.array(
                 zod.union([
-                    zod.unknown(),
+                    zod.json(),
                     zod.object({
                         key: zod.string(),
                         label: zod.union([zod.string(), zod.null()]).optional(),
