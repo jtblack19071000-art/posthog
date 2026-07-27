@@ -2,6 +2,7 @@ import type { CommonConfig } from '~/common/config'
 import {
     KAFKA_APP_METRICS_2,
     KAFKA_CLICKHOUSE_AI_EVENTS_JSON,
+    KAFKA_CLICKHOUSE_FINOPS_USAGE_METERS,
     KAFKA_CLICKHOUSE_HEATMAP_EVENTS,
     KAFKA_CLICKHOUSE_TOPHOG,
     KAFKA_EVENTS_JSON,
@@ -21,6 +22,7 @@ import {
     INGESTION_DOWNSTREAM_PRODUCER,
     INGESTION_UPSTREAM_PRODUCER,
     type ProducerName,
+    WARPSTREAM_SHARED_PRODUCER,
 } from '~/ingestion/common/outputs/producers'
 
 /** Default for FLAG_CALLED_PERSONLESS_DEFAULT_TEAMS: '' disables the personless default so it is opt-in per team via config. */
@@ -201,6 +203,9 @@ export type IngestionConsumerConfig = {
     SKIP_UPDATE_EVENT_AND_PROPERTIES_STEP: boolean
     EVENT_SCHEMA_ENFORCEMENT_ENABLED: boolean
     KAFKA_BATCH_START_LOGGING_ENABLED: boolean
+    // FinOps usage metering: opt-in per deployment (off by default), env-controlled. Emits
+    // product-level usage meters to the finops pipeline; fail-safe, never blocks ingestion.
+    INGESTION_FINOPS_USAGE_METERS_ENABLED: boolean
     /** Teams whose $feature_flag_called events default to personless: '*' for all, '' to disable, or comma-separated team IDs */
     FLAG_CALLED_PERSONLESS_DEFAULT_TEAMS: string
 
@@ -338,6 +343,7 @@ export function getDefaultIngestionConsumerConfig(): IngestionConsumerConfig {
         SKIP_UPDATE_EVENT_AND_PROPERTIES_STEP: false,
         EVENT_SCHEMA_ENFORCEMENT_ENABLED: true,
         KAFKA_BATCH_START_LOGGING_ENABLED: false,
+        INGESTION_FINOPS_USAGE_METERS_ENABLED: false,
         FLAG_CALLED_PERSONLESS_DEFAULT_TEAMS: DEFAULT_FLAG_CALLED_PERSONLESS_DEFAULT_TEAMS,
 
         // $feature_flag_called keep-first dedup config
@@ -446,6 +452,9 @@ export type IngestionOutputsConfig = {
 
     INGESTION_OUTPUT_TOPHOG_TOPIC: string
     INGESTION_OUTPUT_TOPHOG_PRODUCER: ProducerName
+
+    INGESTION_OUTPUT_FINOPS_USAGE_TOPIC: string
+    INGESTION_OUTPUT_FINOPS_USAGE_PRODUCER: ProducerName
 }
 
 export function getDefaultIngestionOutputsConfig(): IngestionOutputsConfig {
@@ -479,5 +488,7 @@ export function getDefaultIngestionOutputsConfig(): IngestionOutputsConfig {
         INGESTION_OUTPUT_LOG_ENTRIES_PRODUCER: INGESTION_DOWNSTREAM_PRODUCER,
         INGESTION_OUTPUT_TOPHOG_TOPIC: KAFKA_CLICKHOUSE_TOPHOG,
         INGESTION_OUTPUT_TOPHOG_PRODUCER: INGESTION_DOWNSTREAM_PRODUCER,
+        INGESTION_OUTPUT_FINOPS_USAGE_TOPIC: KAFKA_CLICKHOUSE_FINOPS_USAGE_METERS,
+        INGESTION_OUTPUT_FINOPS_USAGE_PRODUCER: WARPSTREAM_SHARED_PRODUCER,
     }
 }

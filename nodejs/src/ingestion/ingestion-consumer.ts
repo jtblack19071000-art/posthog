@@ -10,6 +10,7 @@ import { KafkaConsumerInterface, createKafkaConsumer } from '~/common/kafka/cons
 import {
     AppMetricsOutput,
     DlqOutput,
+    FinopsUsageOutput,
     GroupsOutput,
     IngestionWarningsOutput,
     OverflowOutput,
@@ -25,6 +26,7 @@ import {
 } from '~/common/outputs'
 import { IngestionOutputs } from '~/common/outputs/ingestion-outputs'
 import { PersonRepository } from '~/common/persons/repositories/person-repository'
+import { FinopsUsageMeter } from '~/common/services/finops-usage-meter'
 import { instrumentFn } from '~/common/tracing/tracing-utils'
 import { PostgresRouter } from '~/common/utils/db/postgres'
 import {
@@ -88,6 +90,7 @@ export interface IngestionConsumerDeps {
         | PersonMergeEventsOutput
         | AppMetricsOutput
         | TophogOutput
+        | FinopsUsageOutput
     >
     teamManager: TeamManager
     groupTypeManager: GroupTypeManager
@@ -137,6 +140,7 @@ export class IngestionConsumer {
     private eventSchemaEnforcementManager: EventSchemaEnforcementManager
     public readonly promiseScheduler = new PromiseScheduler()
     private topHog!: TopHog
+    private finopsUsageMeter!: FinopsUsageMeter
 
     private joinedPipeline!: ReturnType<
         typeof createJoinedIngestionPipeline<JoinedIngestionPipelineInput, JoinedIngestionPipelineContext>
@@ -241,6 +245,10 @@ export class IngestionConsumer {
             outputs: this.deps.outputs,
             pipeline: this.config.INGESTION_PIPELINE ?? 'unknown',
             lane: this.config.INGESTION_LANE ?? 'unknown',
+        })
+
+        this.finopsUsageMeter = new FinopsUsageMeter(this.deps.outputs, {
+            enabled: this.config.INGESTION_FINOPS_USAGE_METERS_ENABLED,
         })
     }
 
@@ -428,12 +436,40 @@ export class IngestionConsumer {
             }
         }
 
+        // FinOps usage meters, one set per batch, gated on the opt-in flag so the disabled hot
+        // path does no extra work (the meter also no-ops internally). WarpStream bills on
+        // throughput rather than message count, so we meter bytes as well as events: `bytes` uses
+        // the decompressed value size, which is a proportional proxy for the compressed wire bytes
+        // the vendor bill is based on. `events` stays because some downstream costs (ClickHouse
+        // inserts, per-event processing) scale per event rather than per byte.
+        if (this.config.INGESTION_FINOPS_USAGE_METERS_ENABLED) {
+            const batchBytes = messages.reduce((total, message) => total + (message.size ?? 0), 0)
+            const dimensions = { system: 'warpstream', workload: this.groupId, resourceId: this.topic } as const
+            this.finopsUsageMeter.queue({
+                product: 'ingestion',
+                billableUnit: 'events',
+                quantity: messages.length,
+                ...dimensions,
+            })
+            this.finopsUsageMeter.queue({
+                product: 'ingestion',
+                billableUnit: 'bytes',
+                quantity: batchBytes,
+                ...dimensions,
+            })
+        }
+
         return {
             backgroundTask: this.runInstrumented('awaitScheduledWork', async () => {
                 const labels = { groupId: this.groupId }
                 // Drains scheduled produces and the hog transformer invocation results, which
-                // the pipeline's afterBatch flush step schedules as a side effect.
-                await timedHistogram(backgroundTaskProducesDuration, labels, () => this.promiseScheduler.waitForAll())
+                // the pipeline's afterBatch flush step schedules as a side effect. The FinOps
+                // flush is independent of that drain, so run it in parallel rather than after it;
+                // it is internally fail-safe, so it can never reject this task.
+                await Promise.all([
+                    timedHistogram(backgroundTaskProducesDuration, labels, () => this.promiseScheduler.waitForAll()),
+                    this.finopsUsageMeter.flush(),
+                ])
             }),
         }
     }
