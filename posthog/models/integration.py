@@ -392,6 +392,7 @@ class Integration(models.Model):
         META_ADS = "meta-ads"
         PINTEREST_ADS = "pinterest-ads"
         POSTGRESQL = "postgresql"
+        POSTHOG = "posthog"
         REDDIT_ADS = "reddit-ads"
         RESEND = "resend"
         S3_COMPATIBLE = "s3-compatible"
@@ -450,7 +451,8 @@ class Integration(models.Model):
             # The OAuth id is a list of advertiser ids, so prefer whoever authorized the connection.
             return self.config.get("user_email") or self.config.get("user_display_name") or self.integration_id
         if self.kind in OauthIntegration.supported_kinds:
-            oauth_config = OauthIntegration.oauth_config_for_kind(self.kind)
+            region = self.config.get("region") if self.kind == "posthog" else None
+            oauth_config = OauthIntegration.oauth_config_for_kind(self.kind, region)
             return dot_get(self.config, oauth_config.name_path, self.integration_id)
         if self.kind in GoogleCloudIntegration.supported_kinds:
             return self.integration_id or "unknown ID"
@@ -576,9 +578,68 @@ def _salesforce_instance_host(instance_url: str | None) -> str | None:
     return f"https://{host}"
 
 
+# PostHog connect. Unlike every other OAuth kind — which points at a fixed third-party provider —
+# the `posthog` kind points at *another PostHog project*, in a region chosen by the user at connect
+# time. That region may differ from the connecting project's or be the same one (same-region is just
+# region == your own). So its authorize/token/userinfo URLs and client credentials are resolved per
+# target region rather than baked into a static config. The connecting side is the OAuth client; the
+# target region is the authorization server (its /oauth/authorize, /oauth/token, /oauth/userinfo,
+# /oauth/revoke already exist). `openid`+`email` are always requested on top of the user-selected
+# scopes so /oauth/userinfo can identify the connected account (`sub`/`email`).
+POSTHOG_CONNECT_KIND = "posthog"
+POSTHOG_CONNECT_ALLOWED_REGIONS = ("US", "EU", "DEV")
+POSTHOG_CONNECT_DEFAULT_SCOPES = ("task:read", "task:write")
+POSTHOG_CONNECT_IDENTITY_SCOPES = ("openid", "email")
+# The set a user may pick from at connect time. Deliberately narrow: a connection to another PostHog
+# project is standing delegated access, so it is capped at the task verbs for v1 rather than exposing
+# `full`. Widen only with a security review. Identity scopes are auto-added and not user-selectable.
+POSTHOG_CONNECT_GRANTABLE_SCOPES = frozenset(POSTHOG_CONNECT_DEFAULT_SCOPES)
+
+
+def _posthog_connect_target(region: str | None) -> tuple[str, str, str]:
+    """Resolve (base_url, client_id, client_secret) for a remote target cell.
+
+    Raises NotImplementedError for an unknown or unconfigured region so the connect/refresh
+    paths fail closed (surfaced to the user as a reconnect error) rather than silently hitting
+    the wrong cell.
+    """
+    normalized = (region or "").upper()
+    targets = {
+        "US": (
+            settings.POSTHOG_CONNECT_BASE_URL_US,
+            settings.POSTHOG_CONNECT_OAUTH_CLIENT_ID_US,
+            settings.POSTHOG_CONNECT_OAUTH_CLIENT_SECRET_US,
+        ),
+        "EU": (
+            settings.POSTHOG_CONNECT_BASE_URL_EU,
+            settings.POSTHOG_CONNECT_OAUTH_CLIENT_ID_EU,
+            settings.POSTHOG_CONNECT_OAUTH_CLIENT_SECRET_EU,
+        ),
+        "DEV": (
+            settings.POSTHOG_CONNECT_BASE_URL_DEV,
+            settings.POSTHOG_CONNECT_OAUTH_CLIENT_ID_DEV,
+            settings.POSTHOG_CONNECT_OAUTH_CLIENT_SECRET_DEV,
+        ),
+    }
+    if normalized not in targets:
+        raise NotImplementedError(f"PostHog connect OAuth not supported for region {region!r}")
+    base_url, client_id, client_secret = targets[normalized]
+    if not base_url or not client_id or not client_secret:
+        raise NotImplementedError(f"PostHog connect app not configured for region {normalized}")
+    return base_url.rstrip("/"), client_id, client_secret
+
+
+def posthog_connect_base_url(region: str | None) -> str:
+    """Public base URL of a remote target cell (e.g. https://eu.posthog.com), for callers that
+    need to reach its API with a `posthog` integration token. Raises for unknown/unconfigured regions."""
+    base_url, _, _ = _posthog_connect_target(region)
+    return base_url
+
+
 class OauthIntegration:
     supported_kinds = [
         "slack",
+        "posthog",
         "salesforce",
         "hubspot",
         "google-ads",
@@ -609,8 +670,11 @@ class OauthIntegration:
 
     @classmethod
     @cache_for(timedelta(minutes=5))
-    def oauth_config_for_kind(cls, kind: str) -> OauthConfig:
-        config = cls._build_oauth_config(kind)
+    def oauth_config_for_kind(cls, kind: str, region: str | None = None) -> OauthConfig:
+        # `region` only applies to the `posthog` remote kind, whose endpoints depend on the
+        # target cell. cache_for keys on all args, so each (kind, region) pair caches separately;
+        # every other kind is called without region and keeps its single cached entry.
+        config = cls._build_oauth_config(kind, region)
         fallback = settings.OAUTH_CLIENT_FALLBACKS.get(kind)
         if fallback and fallback.get("client_secret"):
             config.client_secret_fallback = fallback["client_secret"]
@@ -618,7 +682,24 @@ class OauthIntegration:
         return config
 
     @classmethod
-    def _build_oauth_config(cls, kind: str) -> OauthConfig:
+    def _build_oauth_config(cls, kind: str, region: str | None = None) -> OauthConfig:
+        if kind == "posthog":
+            base_url, client_id, client_secret = _posthog_connect_target(region)
+            return OauthConfig(
+                authorize_url=f"{base_url}/oauth/authorize",
+                token_url=f"{base_url}/oauth/token",
+                token_info_url=f"{base_url}/oauth/userinfo",
+                token_info_config_fields=["sub", "email"],
+                token_revoke_url=f"{base_url}/oauth/revoke",
+                client_id=client_id,
+                client_secret=client_secret,
+                # Default only; authorize_url overrides with the user-selected scopes (plus the
+                # identity scopes). Token exchange/refresh don't send scope, so this is unused there.
+                scope=" ".join([*POSTHOG_CONNECT_DEFAULT_SCOPES, *POSTHOG_CONNECT_IDENTITY_SCOPES]),
+                id_path="sub",
+                name_path="email",
+                pkce=True,
+            )
         if kind == "slack":
             from_settings = get_instance_settings(
                 [
@@ -981,10 +1062,21 @@ class OauthIntegration:
         return f"{settings.SITE_URL.replace('http://', 'https://')}/integrations/{kind}/callback"
 
     @classmethod
-    def authorize_url(cls, kind: str, token: str, next: str = "") -> str:
-        oauth_config = cls.oauth_config_for_kind(kind)
+    def authorize_url(
+        cls, kind: str, token: str, next: str = "", *, region: str | None = None, scopes: list[str] | None = None
+    ) -> str:
+        oauth_config = cls.oauth_config_for_kind(kind, region)
 
         state_payload: dict[str, str] = {"next": next, "token": token}
+
+        scope = oauth_config.scope
+        if kind == "posthog":
+            # The target cell is the authorization server, so the callback (which runs on the
+            # connecting cell) needs to know which region to exchange the code against — carry it
+            # in state. Always append the identity scopes so /oauth/userinfo can name the account.
+            state_payload["region"] = (region or "").upper()
+            requested = list(scopes) if scopes else list(POSTHOG_CONNECT_DEFAULT_SCOPES)
+            scope = " ".join(dict.fromkeys([*requested, *POSTHOG_CONNECT_IDENTITY_SCOPES]))
 
         if kind == "tiktok-ads":
             # TikTok uses different parameter names
@@ -996,7 +1088,7 @@ class OauthIntegration:
         else:
             query_params = {
                 "client_id": oauth_config.client_id,
-                "scope": oauth_config.scope,
+                "scope": scope,
                 "redirect_uri": cls.redirect_uri(kind),
                 "response_type": "code",
                 "state": urlencode(state_payload),
@@ -1020,7 +1112,13 @@ class OauthIntegration:
     def integration_from_oauth_response(
         cls, kind: str, team_id: int, created_by: User, params: dict[str, str]
     ) -> Integration:
-        oauth_config = cls.oauth_config_for_kind(kind)
+        region: str | None = None
+        if kind == "posthog":
+            # The target region was stashed in state at authorize time; the token exchange must hit
+            # that same cell. Missing/invalid region fails closed via _posthog_connect_target.
+            region = (parse_qs(params.get("state", "")).get("region", [""])[0] or "").upper()
+
+        oauth_config = cls.oauth_config_for_kind(kind, region)
 
         code_verifier: str | None = None
         if oauth_config.pkce:
@@ -1033,6 +1131,10 @@ class OauthIntegration:
             # requires PKCE). Log it so the gap is visible before we enforce PKCE provider-side.
             if not code_verifier:
                 logger.warning("oauth_pkce_verifier_missing", kind=kind, has_state_token=bool(state_token))
+                # posthog is a first-party flow we control both ends of — a missing verifier is never
+                # a legacy-provider compat case here, so fail closed rather than exchanging without PKCE.
+                if kind == "posthog":
+                    raise ValidationError("Remote authorization failed: missing PKCE verifier. Please retry.")
 
         # Reddit uses HTTP Basic Auth https://github.com/reddit-archive/reddit/wiki/OAuth2 and requires a User-Agent header
         if kind == "reddit-ads":
@@ -1166,12 +1268,16 @@ class OauthIntegration:
                     headers={"Authorization": f"Bearer {config['access_token']}"},
                     json={"query": oauth_config.token_info_graphql_query},
                     timeout=10,
+                    # This call carries the access token; don't let a misconfigured/compromised
+                    # provider 30x us into resending it to another origin (matches the exchange/refresh/revoke calls).
+                    allow_redirects=False,
                 )
             else:
                 token_info_res = requests.get(
                     oauth_config.token_info_url.replace(":access_token", config["access_token"]),
                     headers={"Authorization": f"Bearer {config['access_token']}"},
                     timeout=10,
+                    allow_redirects=False,
                 )
 
             if token_info_res.status_code == 200:
@@ -1297,6 +1403,13 @@ class OauthIntegration:
                 logger.exception("Failed to fetch Stripe account name")
                 config["account_name"] = str(integration_id)
 
+        # Persist the target region and namespace the dedup key by it, so the same PostHog account
+        # connected in two different cells yields two distinct integrations instead of colliding on
+        # `sub`. `region` also drives config/refresh/revoke lookups for the lifetime of the row.
+        if kind == "posthog" and integration_id:
+            config["region"] = region
+            integration_id = f"{region}:{integration_id}"
+
         if isinstance(integration_id, int):
             integration_id = str(integration_id)
         elif isinstance(integration_id, list) and len(integration_id) > 0:
@@ -1393,7 +1506,8 @@ class OauthIntegration:
         after a disconnect. Callers treat this as best-effort — the local deletion proceeds
         regardless.
         """
-        oauth_config = self.oauth_config_for_kind(self.integration.kind)
+        region = self.integration.config.get("region") if self.integration.kind == "posthog" else None
+        oauth_config = self.oauth_config_for_kind(self.integration.kind, region)
         if not oauth_config.token_revoke_url:
             return
 
@@ -1552,7 +1666,8 @@ class OauthIntegration:
         """
         Refresh the access token for the integration if necessary
         """
-        oauth_config = self.oauth_config_for_kind(self.integration.kind)
+        region = self.integration.config.get("region") if self.integration.kind == "posthog" else None
+        oauth_config = self.oauth_config_for_kind(self.integration.kind, region)
 
         # Clear out previous token refreshing errors, as they'll be re-set below if another error occurs
         self.integration.errors = ""
