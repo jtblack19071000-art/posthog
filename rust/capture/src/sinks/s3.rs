@@ -1,5 +1,5 @@
+#[cfg(test)]
 use crate::v0_request::ProcessedEvent;
-use async_trait::async_trait;
 use aws_sdk_s3::config::Builder;
 use aws_sdk_s3::Client as S3Client;
 use chrono::{DateTime, Datelike, Utc};
@@ -17,7 +17,8 @@ use tracing::instrument;
 use tracing::log::{debug, error, info};
 
 use crate::api::CaptureError;
-use crate::sinks::Event;
+use crate::sinks::sink::SinkResult;
+use uuid::Uuid;
 
 const FLUSH_INTERVAL: Duration = Duration::from_secs(1);
 const HEALTH_INTERVAL: Duration = Duration::from_secs(10);
@@ -52,14 +53,6 @@ impl EventBuffer {
             time_elapsed: Instant::now(),
             tx,
         }
-    }
-
-    fn add_event(&mut self, event: ProcessedEvent) -> Result<(), CaptureError> {
-        let json = serde_json::to_string(&event.event)?;
-        self.event_bytes.extend_from_slice(json.as_bytes());
-        self.event_bytes.push(b'\n');
-        self.event_count += 1;
-        Ok(())
     }
 
     fn should_flush(&self) -> bool {
@@ -273,30 +266,36 @@ impl Inner {
     }
 }
 
-#[async_trait]
-impl Event for S3Sink {
+impl S3Sink {
+    /// Append each payload to the shared buffer and await the flush outcome the
+    /// buffer broadcasts. Results are batch-uniform: one flush covers the whole
+    /// batch. Pure transport: takes serialized payload bytes keyed by the
+    /// originating event UUID — namespace realization (which S3 path a batch
+    /// lands on) is buffer configuration, owned by the outputs layer's wiring.
     #[instrument(skip_all)]
-    async fn send(&self, event: ProcessedEvent) -> Result<(), CaptureError> {
-        let mut buffer = self.inner.buffer.lock().await;
-        buffer.add_event(event)?;
-        let mut rx = buffer.tx.subscribe();
-        drop(buffer);
-        rx.recv()
-            .await
-            .map_err(|_| CaptureError::NonRetryableSinkError)?
-    }
+    pub async fn publish(&self, payloads: Vec<(Uuid, Vec<u8>)>) -> Vec<SinkResult> {
+        let uuids: Vec<Uuid> = payloads.iter().map(|(uuid, _)| *uuid).collect();
 
-    #[instrument(skip_all)]
-    async fn send_batch(&self, events: Vec<ProcessedEvent>) -> Result<(), CaptureError> {
         let mut buffer = self.inner.buffer.lock().await;
-        for event in events {
-            buffer.add_event(event)?;
+        for (_, payload) in payloads {
+            buffer.event_bytes.extend_from_slice(&payload);
+            buffer.event_bytes.push(b'\n');
+            buffer.event_count += 1;
         }
         let mut rx = buffer.tx.subscribe();
         drop(buffer);
-        rx.recv()
-            .await
-            .map_err(|_| CaptureError::NonRetryableSinkError)?
+
+        let result = match rx.recv().await {
+            Ok(flush_result) => flush_result,
+            Err(_) => Err(CaptureError::NonRetryableSinkError),
+        };
+        match result {
+            Ok(()) => uuids.into_iter().map(SinkResult::ok).collect(),
+            Err(err) => uuids
+                .into_iter()
+                .map(|uuid| SinkResult::err(uuid, err.clone()))
+                .collect(),
+        }
     }
 }
 
@@ -366,6 +365,23 @@ mod tests {
                 skip_heatmap_processing: false,
                 overflow_reason: None,
             },
+        }
+    }
+
+    impl S3Sink {
+        async fn send(&self, event: ProcessedEvent) -> Result<(), CaptureError> {
+            self.send_batch(vec![event]).await
+        }
+
+        async fn send_batch(&self, events: Vec<ProcessedEvent>) -> Result<(), CaptureError> {
+            use crate::serialization::Serializer;
+            use crate::sinks::sink::fold_results;
+            let serializer = Serializer::json();
+            let payloads = events
+                .iter()
+                .map(|event| Ok((event.event.uuid, serializer.serialize(&event.event)?)))
+                .collect::<Result<Vec<_>, CaptureError>>()?;
+            fold_results(self.publish(payloads).await)
         }
     }
 

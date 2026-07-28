@@ -22,8 +22,9 @@ use crate::{
     event_restrictions::{EventContext as RestrictionEventContext, EventRestrictionService},
     events::overflow_stamping::stamp_overflow_reason,
     global_rate_limiter::{GlobalRateLimitKey, GlobalRateLimiter},
+    outputs::PublishesAnalyticsFamily,
     prometheus::{report_clock_skew, report_dropped_events},
-    router, sinks,
+    router,
     utils::uuid_v7_from_datetime,
     v0_request::{
         DataType, OverflowReason, ProcessedEvent, ProcessedEventMetadata, ProcessingContext,
@@ -227,14 +228,14 @@ pub fn process_single_event(
 /// goes through the shared [`stamp_overflow_reason`] helper, which the AI
 /// (`ai_endpoint::ai_handler`) and OTEL (`otel::otel_handler`) paths also
 /// call so every `DataType::AnalyticsMain` event gets identical limiter
-/// semantics regardless of entry point. The kafka sink is a pure mechanism
-/// layer — it reads `ProcessedEventMetadata::data_type`,
-/// `overflow_reason`, `force_overflow`, `redirect_to_dlq`, and
-/// `redirect_to_topic` to decide which topic and key to produce to.
+/// semantics regardless of entry point. The outputs layer resolves the lane
+/// from `ProcessedEventMetadata` (`overflow_reason`, `force_overflow`,
+/// `redirect_to_dlq`, `redirect_to_topic`), serializes, and publishes through
+/// the deployment's configured targets.
 #[instrument(skip_all, fields(events = events.len(), request_id))]
 #[allow(clippy::too_many_arguments)]
-pub async fn process_events(
-    sink: Arc<dyn sinks::Event + Send + Sync>,
+pub async fn process_events<T: PublishesAnalyticsFamily>(
+    outputs: Arc<T>,
     dropper: Arc<TokenDropper>,
     restriction_service: Option<EventRestrictionService>,
     historical_cfg: router::HistoricalConfig,
@@ -471,11 +472,10 @@ pub async fn process_events(
         return Ok(());
     }
 
-    if events.len() == 1 {
-        sink.send(events[0].clone()).await?;
-    } else {
-        sink.send_batch(events).await?;
-    }
+    // Record the batch-size histogram up front so the distribution is a
+    // faithful view of batches submitted, not only those that succeeded.
+    metrics::histogram!("capture_event_batch_size").record(events.len() as f64);
+    outputs.publish_folded(events).await?;
 
     debug_or_info!(chatty_debug_enabled, context=?context, "sent analytics events");
 
@@ -486,7 +486,7 @@ pub async fn process_events(
 mod tests {
     use super::*;
     use crate::utils::uuid_v7_from_datetime;
-    use crate::v0_request::{OverflowReason, ProcessingContext};
+    use crate::v0_request::ProcessingContext;
     use chrono::{DateTime, TimeZone, Utc};
     use common_types::RawEvent;
     use serde_json::json;
@@ -736,7 +736,31 @@ mod tests {
         EventRestrictionService, Pipeline, Restriction, RestrictionFilters, RestrictionManager,
         RestrictionScope, RestrictionType,
     };
-    use crate::sinks::test_sink::MockSink;
+    use crate::outputs::testing::MockOutputs;
+    use crate::outputs::topics::test_topics;
+    use crate::outputs::{AnalyticsFamilyOutputs, Outputs, PrepSpec};
+
+    /// Wrap a test surface in the outputs table `process_events` publishes
+    /// through: an analytics-family table whose rows all share the surface,
+    /// so captures land in one place regardless of pipeline.
+    fn table<T: Outputs + 'static>(sink: &Arc<T>) -> Arc<AnalyticsFamilyOutputs> {
+        let row = || -> Arc<dyn Outputs> { sink.clone() };
+        Arc::new(AnalyticsFamilyOutputs {
+            analytics: row(),
+            ai: row(),
+            heatmaps: row(),
+            warnings: row(),
+            error_tracking: row(),
+        })
+    }
+
+    use crate::outputs::AddressedPayload;
+    use crate::pipeline::{Address, AiLane, AnalyticsLane, BasicLane, Pipeline as CapturePipeline};
+
+    /// Deserialize a captured payload back into the event it carries.
+    fn event_of(p: &AddressedPayload) -> common_types::CapturedEvent {
+        serde_json::from_slice(&p.payload).expect("payload must be json")
+    }
     use rstest::rstest;
     use std::time::Duration;
 
@@ -752,7 +776,7 @@ mod tests {
             None,
         )];
 
-        let sink = Arc::new(MockSink::new());
+        let sink = Arc::new(MockOutputs::new());
         let dropper = Arc::new(limiters::token_dropper::TokenDropper::default());
         let historical_cfg = router::HistoricalConfig::new(false, 1);
 
@@ -772,7 +796,7 @@ mod tests {
         service.update(manager).await;
 
         let result = process_events(
-            sink.clone(),
+            table(&sink),
             dropper,
             Some(service),
             historical_cfg,
@@ -787,7 +811,7 @@ mod tests {
 
         assert!(result.is_ok());
         // Event should be dropped
-        assert_eq!(sink.get_events().len(), 0);
+        assert_eq!(sink.get_payloads().len(), 0);
     }
 
     #[tokio::test]
@@ -802,7 +826,7 @@ mod tests {
             None,
         )];
 
-        let sink = Arc::new(MockSink::new());
+        let sink = Arc::new(MockOutputs::new());
         let dropper = Arc::new(limiters::token_dropper::TokenDropper::default());
         let historical_cfg = router::HistoricalConfig::new(false, 1);
 
@@ -822,7 +846,7 @@ mod tests {
         service.update(manager).await;
 
         let result = process_events(
-            sink.clone(),
+            table(&sink),
             dropper,
             Some(service),
             historical_cfg,
@@ -836,9 +860,12 @@ mod tests {
         .await;
 
         assert!(result.is_ok());
-        let captured = sink.get_events();
+        let captured = sink.get_payloads();
         assert_eq!(captured.len(), 1);
-        assert!(captured[0].metadata.force_overflow);
+        assert_eq!(
+            captured[0].address,
+            Address::Analytics(AnalyticsLane::Overflow)
+        );
     }
 
     #[tokio::test]
@@ -853,7 +880,7 @@ mod tests {
             None,
         )];
 
-        let sink = Arc::new(MockSink::new());
+        let sink = Arc::new(MockOutputs::new());
         let dropper = Arc::new(limiters::token_dropper::TokenDropper::default());
         let historical_cfg = router::HistoricalConfig::new(false, 1);
 
@@ -873,7 +900,7 @@ mod tests {
         service.update(manager).await;
 
         let result = process_events(
-            sink.clone(),
+            table(&sink),
             dropper,
             Some(service),
             historical_cfg,
@@ -887,9 +914,13 @@ mod tests {
         .await;
 
         assert!(result.is_ok());
-        let captured = sink.get_events();
+        let captured = sink.get_payloads();
         assert_eq!(captured.len(), 1);
-        assert!(captured[0].metadata.skip_person_processing);
+        assert_eq!(
+            captured[0].headers.force_disable_person_processing,
+            Some(true)
+        );
+        assert!(captured[0].key.is_none());
     }
 
     #[tokio::test]
@@ -904,7 +935,7 @@ mod tests {
             None,
         )];
 
-        let sink = Arc::new(MockSink::new());
+        let sink = Arc::new(MockOutputs::new());
         let dropper = Arc::new(limiters::token_dropper::TokenDropper::default());
         let historical_cfg = router::HistoricalConfig::new(false, 1);
 
@@ -924,7 +955,7 @@ mod tests {
         service.update(manager).await;
 
         let result = process_events(
-            sink.clone(),
+            table(&sink),
             dropper,
             Some(service),
             historical_cfg,
@@ -938,9 +969,9 @@ mod tests {
         .await;
 
         assert!(result.is_ok());
-        let captured = sink.get_events();
+        let captured = sink.get_payloads();
         assert_eq!(captured.len(), 1);
-        assert!(captured[0].metadata.redirect_to_dlq);
+        assert_eq!(captured[0].address, Address::Analytics(AnalyticsLane::Dlq));
     }
 
     #[tokio::test]
@@ -955,7 +986,7 @@ mod tests {
             None,
         )];
 
-        let sink = Arc::new(MockSink::new());
+        let sink = Arc::new(MockOutputs::new());
         let dropper = Arc::new(limiters::token_dropper::TokenDropper::default());
         let historical_cfg = router::HistoricalConfig::new(false, 1);
 
@@ -982,7 +1013,7 @@ mod tests {
         service.update(manager).await;
 
         let result = process_events(
-            sink.clone(),
+            table(&sink),
             dropper,
             Some(service),
             historical_cfg,
@@ -996,10 +1027,17 @@ mod tests {
         .await;
 
         assert!(result.is_ok());
-        let captured = sink.get_events();
+        let captured = sink.get_payloads();
         assert_eq!(captured.len(), 1);
-        assert!(captured[0].metadata.force_overflow);
-        assert!(captured[0].metadata.skip_person_processing);
+        assert_eq!(
+            captured[0].address,
+            Address::Analytics(AnalyticsLane::Overflow)
+        );
+        assert!(captured[0].key.is_none());
+        assert_eq!(
+            captured[0].headers.force_disable_person_processing,
+            Some(true)
+        );
     }
 
     #[tokio::test]
@@ -1014,13 +1052,13 @@ mod tests {
             None,
         )];
 
-        let sink = Arc::new(MockSink::new());
+        let sink = Arc::new(MockOutputs::new());
         let dropper = Arc::new(limiters::token_dropper::TokenDropper::default());
         let historical_cfg = router::HistoricalConfig::new(false, 1);
 
         // No restriction service
         let result = process_events(
-            sink.clone(),
+            table(&sink),
             dropper,
             None,
             historical_cfg,
@@ -1034,12 +1072,11 @@ mod tests {
         .await;
 
         assert!(result.is_ok());
-        let captured = sink.get_events();
+        let captured = sink.get_payloads();
         assert_eq!(captured.len(), 1);
-        assert!(!captured[0].metadata.force_overflow);
-        assert!(!captured[0].metadata.skip_person_processing);
-        assert!(!captured[0].metadata.redirect_to_dlq);
-        assert!(captured[0].metadata.redirect_to_topic.is_none());
+        assert_eq!(captured[0].address, Address::Analytics(AnalyticsLane::Main));
+        assert!(captured[0].key.is_some());
+        assert_eq!(captured[0].headers.force_disable_person_processing, None);
     }
 
     #[tokio::test]
@@ -1054,7 +1091,7 @@ mod tests {
             None,
         )];
 
-        let sink = Arc::new(MockSink::new());
+        let sink = Arc::new(MockOutputs::new());
         let dropper = Arc::new(limiters::token_dropper::TokenDropper::default());
         let historical_cfg = router::HistoricalConfig::new(false, 1);
 
@@ -1076,7 +1113,7 @@ mod tests {
         service.update(manager).await;
 
         let result = process_events(
-            sink.clone(),
+            table(&sink),
             dropper,
             Some(service),
             historical_cfg,
@@ -1091,7 +1128,7 @@ mod tests {
 
         assert!(result.is_ok());
         // Event should NOT be dropped because filter doesn't match
-        let captured = sink.get_events();
+        let captured = sink.get_payloads();
         assert_eq!(captured.len(), 1);
     }
 
@@ -1107,7 +1144,7 @@ mod tests {
             None,
         )];
 
-        let sink = Arc::new(MockSink::new());
+        let sink = Arc::new(MockOutputs::new());
         let dropper = Arc::new(limiters::token_dropper::TokenDropper::default());
         let historical_cfg = router::HistoricalConfig::new(false, 1);
 
@@ -1126,7 +1163,7 @@ mod tests {
         service.update(manager).await;
 
         let result = process_events(
-            sink.clone(),
+            table(&sink),
             dropper,
             Some(service),
             historical_cfg,
@@ -1140,11 +1177,14 @@ mod tests {
         .await;
 
         assert!(result.is_ok());
-        let captured = sink.get_events();
+        let captured = sink.get_payloads();
         assert_eq!(captured.len(), 1);
         assert_eq!(
-            captured[0].metadata.redirect_to_topic,
-            Some("custom_events_topic".to_string())
+            captured[0].address,
+            Address::Custom {
+                pipeline: CapturePipeline::Analytics,
+                topic: "custom_events_topic".to_string(),
+            }
         );
     }
 
@@ -1188,12 +1228,12 @@ mod tests {
             ),
         ];
 
-        let sink = Arc::new(MockSink::new());
+        let sink = Arc::new(MockOutputs::new());
         let dropper = Arc::new(limiters::token_dropper::TokenDropper::default());
         let historical_cfg = router::HistoricalConfig::new(false, 1);
 
         process_events(
-            sink.clone(),
+            table(&sink),
             dropper,
             None,
             historical_cfg,
@@ -1207,27 +1247,25 @@ mod tests {
         .await
         .unwrap();
 
-        let captured = sink.get_events();
+        let captured = sink.get_payloads();
         assert_eq!(captured.len(), 2);
         let ai_event = captured
             .iter()
-            .find(|e| e.event.event == "$ai_generation")
+            .find(|p| event_of(p).data.contains("$ai_generation"))
             .unwrap();
         let expected = if expect_diverted {
-            DataType::AiEvents
+            Address::Ai(AiLane::Main)
         } else {
-            DataType::AnalyticsMain
+            Address::Analytics(AnalyticsLane::Main)
         };
-        assert_eq!(ai_event.metadata.data_type, expected);
-        // Lane assignment must not leak into the restriction-driven redirect
-        // mechanism; the sink resolves the AI topic from the data type alone.
-        assert_eq!(ai_event.metadata.redirect_to_topic, None);
+        // A lane address (never Custom) also pins that lane assignment does
+        // not leak into the restriction-driven redirect mechanism.
+        assert_eq!(ai_event.address, expected);
         let pageview = captured
             .iter()
-            .find(|e| e.event.event == "$pageview")
+            .find(|p| event_of(p).data.contains("$pageview"))
             .unwrap();
-        assert_eq!(pageview.metadata.data_type, DataType::AnalyticsMain);
-        assert_eq!(pageview.metadata.redirect_to_topic, None);
+        assert_eq!(pageview.address, Address::Analytics(AnalyticsLane::Main));
     }
 
     /// A diverted `$ai_*` event is governed by ai-scoped restrictions (the
@@ -1253,7 +1291,7 @@ mod tests {
             None,
         )];
 
-        let sink = Arc::new(MockSink::new());
+        let sink = Arc::new(MockOutputs::new());
         let dropper = Arc::new(limiters::token_dropper::TokenDropper::default());
         let historical_cfg = router::HistoricalConfig::new(false, 1);
 
@@ -1274,7 +1312,7 @@ mod tests {
         service.update(manager).await;
 
         process_events(
-            sink.clone(),
+            table(&sink),
             dropper,
             Some(service),
             historical_cfg,
@@ -1288,12 +1326,12 @@ mod tests {
         .await
         .unwrap();
 
-        let captured = sink.get_events();
+        let captured = sink.get_payloads();
         if expect_dropped {
             assert!(captured.is_empty());
         } else {
             assert_eq!(captured.len(), 1);
-            assert_eq!(captured[0].metadata.data_type, DataType::AiEvents);
+            assert_eq!(captured[0].address, Address::Ai(AiLane::Main));
         }
     }
 
@@ -1315,7 +1353,7 @@ mod tests {
             None,
         )];
 
-        let sink = Arc::new(MockSink::new());
+        let sink = Arc::new(MockOutputs::new());
         let dropper = Arc::new(limiters::token_dropper::TokenDropper::default());
         let historical_cfg = router::HistoricalConfig::new(false, 1);
 
@@ -1336,7 +1374,7 @@ mod tests {
         service.update(manager).await;
 
         process_events(
-            sink.clone(),
+            table(&sink),
             dropper,
             Some(service),
             historical_cfg,
@@ -1350,12 +1388,14 @@ mod tests {
         .await
         .unwrap();
 
-        let captured = sink.get_events();
+        let captured = sink.get_payloads();
         assert_eq!(captured.len(), 1);
-        assert_eq!(captured[0].metadata.data_type, DataType::AiEvents);
         assert_eq!(
-            captured[0].metadata.redirect_to_topic,
-            Some("custom_events_topic".to_string())
+            captured[0].address,
+            Address::Custom {
+                pipeline: CapturePipeline::Ai,
+                topic: "custom_events_topic".to_string(),
+            }
         );
     }
 
@@ -1366,7 +1406,7 @@ mod tests {
     // warnings) must pass through the restriction stage untouched so that an
     // analytics-scoped DropEvent/RedirectToDlq/etc. does not cross pipelines.
 
-    async fn process_single_with_drop_restriction(event_name: &str) -> Vec<ProcessedEvent> {
+    async fn process_single_with_drop_restriction(event_name: &str) -> Vec<AddressedPayload> {
         let now = DateTime::parse_from_rfc3339("2023-01-01T12:00:00Z")
             .unwrap()
             .with_timezone(&Utc);
@@ -1378,7 +1418,7 @@ mod tests {
             None,
         )];
 
-        let sink = Arc::new(MockSink::new());
+        let sink = Arc::new(MockOutputs::new());
         let dropper = Arc::new(limiters::token_dropper::TokenDropper::default());
         let historical_cfg = router::HistoricalConfig::new(false, 1);
 
@@ -1397,7 +1437,7 @@ mod tests {
         service.update(manager).await;
 
         process_events(
-            sink.clone(),
+            table(&sink),
             dropper,
             Some(service),
             historical_cfg,
@@ -1411,21 +1451,21 @@ mod tests {
         .await
         .unwrap();
 
-        sink.get_events()
+        sink.get_payloads()
     }
 
     #[rstest]
-    #[case("$exception", DataType::ExceptionErrorTracking)]
-    #[case("$$heatmap", DataType::HeatmapMain)]
-    #[case("$$client_ingestion_warning", DataType::ClientIngestionWarning)]
+    #[case("$exception", Address::ErrorTracking(BasicLane::Main))]
+    #[case("$$heatmap", Address::Heatmaps(BasicLane::Main))]
+    #[case("$$client_ingestion_warning", Address::Warnings(BasicLane::Main))]
     #[tokio::test]
     async fn test_non_analytics_events_bypass_drop_restriction(
         #[case] event_name: &str,
-        #[case] expected_data_type: DataType,
+        #[case] expected_address: Address,
     ) {
         let captured = process_single_with_drop_restriction(event_name).await;
         assert_eq!(captured.len(), 1);
-        assert_eq!(captured[0].metadata.data_type, expected_data_type);
+        assert_eq!(captured[0].address, expected_address);
     }
 
     #[tokio::test]
@@ -1441,7 +1481,7 @@ mod tests {
             None,
         )];
 
-        let sink = Arc::new(MockSink::new());
+        let sink = Arc::new(MockOutputs::new());
         let dropper = Arc::new(limiters::token_dropper::TokenDropper::default());
         let historical_cfg = router::HistoricalConfig::new(false, 1);
 
@@ -1472,7 +1512,7 @@ mod tests {
         service.update(manager).await;
 
         process_events(
-            sink.clone(),
+            table(&sink),
             dropper,
             Some(service),
             historical_cfg,
@@ -1486,16 +1526,11 @@ mod tests {
         .await
         .unwrap();
 
-        let captured = sink.get_events();
+        let captured = sink.get_payloads();
         assert_eq!(captured.len(), 1);
-        assert_eq!(
-            captured[0].metadata.data_type,
-            DataType::ExceptionErrorTracking
-        );
-        assert!(!captured[0].metadata.force_overflow);
-        assert!(!captured[0].metadata.skip_person_processing);
-        assert!(!captured[0].metadata.redirect_to_dlq);
-        assert!(captured[0].metadata.redirect_to_topic.is_none());
+        assert_eq!(captured[0].address, Address::ErrorTracking(BasicLane::Main));
+        assert!(captured[0].key.is_some());
+        assert_eq!(captured[0].headers.force_disable_person_processing, None);
     }
 
     /// With an errortracking service configured, `$exception` events should be
@@ -1523,7 +1558,7 @@ mod tests {
             ),
         ];
 
-        let sink = Arc::new(MockSink::new());
+        let sink = Arc::new(MockOutputs::new());
         let dropper = Arc::new(limiters::token_dropper::TokenDropper::default());
         let historical_cfg = router::HistoricalConfig::new(false, 1);
 
@@ -1546,7 +1581,7 @@ mod tests {
         service.update(manager).await;
 
         process_events(
-            sink.clone(),
+            table(&sink),
             dropper,
             Some(service),
             historical_cfg,
@@ -1560,14 +1595,14 @@ mod tests {
         .await
         .unwrap();
 
-        let captured = sink.get_events();
+        let captured = sink.get_payloads();
         assert_eq!(
             captured.len(),
             1,
             "exception should be dropped, pageview kept"
         );
-        assert_eq!(captured[0].metadata.data_type, DataType::AnalyticsMain);
-        assert_eq!(captured[0].event.event, "$pageview");
+        assert_eq!(captured[0].address, Address::Analytics(AnalyticsLane::Main));
+        assert_eq!(event_of(&captured[0]).event, "$pageview");
     }
 
     /// Mirror image: an analytics-scoped DropEvent must drop analytics events
@@ -1594,7 +1629,7 @@ mod tests {
             ),
         ];
 
-        let sink = Arc::new(MockSink::new());
+        let sink = Arc::new(MockOutputs::new());
         let dropper = Arc::new(limiters::token_dropper::TokenDropper::default());
         let historical_cfg = router::HistoricalConfig::new(false, 1);
 
@@ -1615,7 +1650,7 @@ mod tests {
         service.update(manager).await;
 
         process_events(
-            sink.clone(),
+            table(&sink),
             dropper,
             Some(service),
             historical_cfg,
@@ -1629,17 +1664,14 @@ mod tests {
         .await
         .unwrap();
 
-        let captured = sink.get_events();
+        let captured = sink.get_payloads();
         assert_eq!(
             captured.len(),
             1,
             "pageview should be dropped, exception kept"
         );
-        assert_eq!(
-            captured[0].metadata.data_type,
-            DataType::ExceptionErrorTracking
-        );
-        assert_eq!(captured[0].event.event, "$exception");
+        assert_eq!(captured[0].address, Address::ErrorTracking(BasicLane::Main));
+        assert_eq!(event_of(&captured[0]).event, "$exception");
     }
 
     #[tokio::test]
@@ -1657,7 +1689,7 @@ mod tests {
             None,
         )];
 
-        let sink = Arc::new(MockSink::new());
+        let sink = Arc::new(MockOutputs::new());
         let dropper = Arc::new(limiters::token_dropper::TokenDropper::default());
         let historical_cfg = router::HistoricalConfig::new(false, 1);
 
@@ -1676,7 +1708,7 @@ mod tests {
         service.update(manager).await;
 
         process_events(
-            sink.clone(),
+            table(&sink),
             dropper,
             Some(service),
             historical_cfg,
@@ -1690,7 +1722,7 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(sink.get_events().len(), 0);
+        assert_eq!(sink.get_payloads().len(), 0);
     }
 
     // ============ overflow_reason stamping tests ============
@@ -1726,12 +1758,12 @@ mod tests {
             None,
         )];
 
-        let sink = Arc::new(MockSink::new());
+        let sink = Arc::new(MockOutputs::new());
         let dropper = Arc::new(limiters::token_dropper::TokenDropper::default());
         let historical_cfg = router::HistoricalConfig::new(false, 1);
 
         process_events(
-            sink.clone(),
+            table(&sink),
             dropper,
             None,
             historical_cfg,
@@ -1745,9 +1777,9 @@ mod tests {
         .await
         .unwrap();
 
-        let captured = sink.get_events();
+        let captured = sink.get_payloads();
         assert_eq!(captured.len(), 1);
-        assert_eq!(captured[0].metadata.overflow_reason, None);
+        assert_eq!(captured[0].address, Address::Analytics(AnalyticsLane::Main));
     }
 
     #[tokio::test]
@@ -1762,14 +1794,14 @@ mod tests {
             None,
         )];
 
-        let sink = Arc::new(MockSink::new());
+        let sink = Arc::new(MockOutputs::new());
         let dropper = Arc::new(limiters::token_dropper::TokenDropper::default());
         let historical_cfg = router::HistoricalConfig::new(false, 1);
         // test_token is in the reroute list -> ForceLimited
         let limiter = build_limiter(10, 10, Some("test_token".to_string()), false);
 
         process_events(
-            sink.clone(),
+            table(&sink),
             dropper,
             None,
             historical_cfg,
@@ -1783,12 +1815,13 @@ mod tests {
         .await
         .unwrap();
 
-        let captured = sink.get_events();
+        let captured = sink.get_payloads();
         assert_eq!(captured.len(), 1);
         assert_eq!(
-            captured[0].metadata.overflow_reason,
-            Some(OverflowReason::ForceLimited)
+            captured[0].address,
+            Address::Analytics(AnalyticsLane::Overflow)
         );
+        assert!(captured[0].key.is_none());
     }
 
     /// End-to-end gate for the AI overflow valve: a diverted `$ai_*` event
@@ -1814,14 +1847,19 @@ mod tests {
             None,
         )];
 
-        let sink = Arc::new(MockSink::new());
+        // The AI limiter exists exactly when the valve is armed, so the
+        // capturing surface preps with the matching valve state.
+        let sink = Arc::new(MockOutputs::with_prep(PrepSpec::new(
+            crate::config::EnvelopeCompression::None,
+            ai_limiter_present,
+        )));
         let dropper = Arc::new(limiters::token_dropper::TokenDropper::default());
         let historical_cfg = router::HistoricalConfig::new(false, 1);
         let ai_limiter = ai_limiter_present
             .then(|| build_limiter(10, 10, Some("test_token".to_string()), false));
 
         process_events(
-            sink.clone(),
+            table(&sink),
             dropper,
             None,
             historical_cfg,
@@ -1835,10 +1873,13 @@ mod tests {
         .await
         .unwrap();
 
-        let captured = sink.get_events();
+        let captured = sink.get_payloads();
         assert_eq!(captured.len(), 1);
-        assert_eq!(captured[0].metadata.data_type, DataType::AiEvents);
-        assert_eq!(captured[0].metadata.overflow_reason, expected_reason);
+        let expected_address = match expected_reason {
+            Some(_) => Address::Ai(AiLane::Overflow),
+            None => Address::Ai(AiLane::Main),
+        };
+        assert_eq!(captured[0].address, expected_address);
     }
 
     #[tokio::test]
@@ -1852,14 +1893,14 @@ mod tests {
             create_test_event(Some("2023-01-01T11:00:00Z".to_string()), None, None),
         ];
 
-        let sink = Arc::new(MockSink::new());
+        let sink = Arc::new(MockOutputs::new());
         let dropper = Arc::new(limiters::token_dropper::TokenDropper::default());
         let historical_cfg = router::HistoricalConfig::new(false, 1);
         // burst of 1 -> first event passes, second event rate-limited
         let limiter = build_limiter(1, 1, None, true);
 
         process_events(
-            sink.clone(),
+            table(&sink),
             dropper,
             None,
             historical_cfg,
@@ -1873,15 +1914,14 @@ mod tests {
         .await
         .unwrap();
 
-        let captured = sink.get_events();
+        let captured = sink.get_payloads();
         assert_eq!(captured.len(), 2);
-        assert_eq!(captured[0].metadata.overflow_reason, None);
+        assert_eq!(captured[0].address, Address::Analytics(AnalyticsLane::Main));
         assert_eq!(
-            captured[1].metadata.overflow_reason,
-            Some(OverflowReason::RateLimited {
-                preserve_locality: true,
-            })
+            captured[1].address,
+            Address::Analytics(AnalyticsLane::Overflow)
         );
+        assert!(captured[1].key.is_some());
     }
 
     #[tokio::test]
@@ -1895,13 +1935,13 @@ mod tests {
             create_test_event(Some("2023-01-01T11:00:00Z".to_string()), None, None),
         ];
 
-        let sink = Arc::new(MockSink::new());
+        let sink = Arc::new(MockOutputs::new());
         let dropper = Arc::new(limiters::token_dropper::TokenDropper::default());
         let historical_cfg = router::HistoricalConfig::new(false, 1);
         let limiter = build_limiter(1, 1, None, false);
 
         process_events(
-            sink.clone(),
+            table(&sink),
             dropper,
             None,
             historical_cfg,
@@ -1915,13 +1955,12 @@ mod tests {
         .await
         .unwrap();
 
-        let captured = sink.get_events();
+        let captured = sink.get_payloads();
         assert_eq!(
-            captured[1].metadata.overflow_reason,
-            Some(OverflowReason::RateLimited {
-                preserve_locality: false,
-            })
+            captured[1].address,
+            Address::Analytics(AnalyticsLane::Overflow)
         );
+        assert!(captured[1].key.is_none());
     }
 
     #[tokio::test]
@@ -1939,7 +1978,7 @@ mod tests {
             None,
         )];
 
-        let sink = Arc::new(MockSink::new());
+        let sink = Arc::new(MockOutputs::new());
         let dropper = Arc::new(limiters::token_dropper::TokenDropper::default());
         let historical_cfg = router::HistoricalConfig::new(false, 1);
         // Even with a limiter that would flag this token, force_overflow wins.
@@ -1960,7 +1999,7 @@ mod tests {
         service.update(manager).await;
 
         process_events(
-            sink.clone(),
+            table(&sink),
             dropper,
             Some(service),
             historical_cfg,
@@ -1974,10 +2013,12 @@ mod tests {
         .await
         .unwrap();
 
-        let captured = sink.get_events();
+        let captured = sink.get_payloads();
         assert_eq!(captured.len(), 1);
-        assert!(captured[0].metadata.force_overflow);
-        assert_eq!(captured[0].metadata.overflow_reason, None);
+        assert_eq!(
+            captured[0].address,
+            Address::Analytics(AnalyticsLane::Overflow)
+        );
     }
 
     #[tokio::test]
@@ -1995,13 +2036,13 @@ mod tests {
             None,
         )];
 
-        let sink = Arc::new(MockSink::new());
+        let sink = Arc::new(MockOutputs::new());
         let dropper = Arc::new(limiters::token_dropper::TokenDropper::default());
         let historical_cfg = router::HistoricalConfig::new(false, 1);
         let limiter = build_limiter(10, 10, Some("test_token".to_string()), false);
 
         process_events(
-            sink.clone(),
+            table(&sink),
             dropper,
             None,
             historical_cfg,
@@ -2015,13 +2056,12 @@ mod tests {
         .await
         .unwrap();
 
-        let captured = sink.get_events();
+        let captured = sink.get_payloads();
         assert_eq!(captured.len(), 1);
         assert_eq!(
-            captured[0].metadata.data_type,
-            DataType::AnalyticsHistorical
+            captured[0].address,
+            Address::Analytics(AnalyticsLane::Historical)
         );
-        assert_eq!(captured[0].metadata.overflow_reason, None);
     }
 
     // ============ global rate limiter x overflow limiter interplay ============
@@ -2042,7 +2082,7 @@ mod tests {
             create_test_event(Some("2023-01-01T11:00:00Z".to_string()), None, None),
         ];
 
-        let sink = Arc::new(MockSink::new());
+        let sink = Arc::new(MockOutputs::new());
         let dropper = Arc::new(limiters::token_dropper::TokenDropper::default());
         let historical_cfg = router::HistoricalConfig::new(false, 1);
 
@@ -2054,7 +2094,7 @@ mod tests {
         let overflow_limiter = build_limiter(1, 1, None, true);
 
         process_events(
-            sink.clone(),
+            table(&sink),
             dropper,
             None,
             historical_cfg,
@@ -2068,34 +2108,36 @@ mod tests {
         .await
         .unwrap();
 
-        let captured = sink.get_events();
+        let captured = sink.get_payloads();
         assert_eq!(captured.len(), 2);
 
         // event[0]: global RL stamps skip_person_processing + ForceLimited; within
         // the overflow limiter's burst, so the ForceLimited stamp survives.
-        assert!(
-            captured[0].metadata.skip_person_processing,
-            "event[0]: global RL should set skip_person_processing"
+        assert_eq!(
+            captured[0].headers.force_disable_person_processing,
+            Some(true),
+            "event[0]: global RL should disable person processing"
         );
         assert_eq!(
-            captured[0].metadata.overflow_reason,
-            Some(OverflowReason::ForceLimited),
+            captured[0].address,
+            Address::Analytics(AnalyticsLane::Overflow),
             "event[0]: global RL reroutes the hot key to overflow via ForceLimited"
         );
+        assert!(captured[0].key.is_none());
 
         // event[1]: BOTH stamps fire. skip_person_processing from global RL,
         // overflow_reason=RateLimited{preserve_locality: true} from OverflowLimiter.
-        assert!(
-            captured[1].metadata.skip_person_processing,
-            "event[1]: global RL should set skip_person_processing"
+        assert_eq!(
+            captured[1].headers.force_disable_person_processing,
+            Some(true),
+            "event[1]: global RL should disable person processing"
         );
         assert_eq!(
-            captured[1].metadata.overflow_reason,
-            Some(OverflowReason::RateLimited {
-                preserve_locality: true,
-            }),
-            "event[1]: overflow limiter should stamp RateLimited{{preserve_locality: true}}"
+            captured[1].address,
+            Address::Analytics(AnalyticsLane::Overflow),
+            "event[1]: overflow limiter should reroute to overflow, preserving locality"
         );
+        assert!(captured[1].key.is_some());
     }
 
     #[tokio::test]
@@ -2113,13 +2155,13 @@ mod tests {
             None,
         )];
 
-        let sink = Arc::new(MockSink::new());
+        let sink = Arc::new(MockOutputs::new());
         let dropper = Arc::new(limiters::token_dropper::TokenDropper::default());
         let historical_cfg = router::HistoricalConfig::new(false, 1);
         let global_limiter = Arc::new(GlobalRateLimiter::mock_limiting(&["test_token:test_user"]));
 
         process_events(
-            sink.clone(),
+            table(&sink),
             dropper,
             None,
             historical_cfg,
@@ -2133,14 +2175,17 @@ mod tests {
         .await
         .unwrap();
 
-        let captured = sink.get_events();
+        let captured = sink.get_payloads();
         assert_eq!(captured.len(), 1);
-        assert_eq!(captured[0].metadata.data_type, DataType::AnalyticsMain);
-        assert!(captured[0].metadata.skip_person_processing);
         assert_eq!(
-            captured[0].metadata.overflow_reason,
-            Some(OverflowReason::ForceLimited),
+            captured[0].address,
+            Address::Analytics(AnalyticsLane::Overflow),
             "globally limited AnalyticsMain should be rerouted to overflow"
+        );
+        assert!(captured[0].key.is_none());
+        assert_eq!(
+            captured[0].headers.force_disable_person_processing,
+            Some(true)
         );
     }
 
@@ -2159,13 +2204,13 @@ mod tests {
             None,
         )];
 
-        let sink = Arc::new(MockSink::new());
+        let sink = Arc::new(MockOutputs::new());
         let dropper = Arc::new(limiters::token_dropper::TokenDropper::default());
         let historical_cfg = router::HistoricalConfig::new(false, 1);
         let global_limiter = Arc::new(GlobalRateLimiter::mock_limiting(&["test_token:test_user"]));
 
         process_events(
-            sink.clone(),
+            table(&sink),
             dropper,
             None,
             historical_cfg,
@@ -2179,17 +2224,18 @@ mod tests {
         .await
         .unwrap();
 
-        let captured = sink.get_events();
+        let captured = sink.get_payloads();
         assert_eq!(captured.len(), 1);
-        assert_eq!(
-            captured[0].metadata.data_type,
-            DataType::AnalyticsHistorical
-        );
         // Person processing disabled...
-        assert!(captured[0].metadata.skip_person_processing);
+        assert_eq!(
+            captured[0].headers.force_disable_person_processing,
+            Some(true)
+        );
         // ...but NOT rerouted to overflow.
-        assert_eq!(captured[0].metadata.overflow_reason, None);
-        assert!(!captured[0].metadata.force_overflow);
+        assert_eq!(
+            captured[0].address,
+            Address::Analytics(AnalyticsLane::Historical)
+        );
     }
 
     // ==================== Import-mode legacy path tests ======================
@@ -2209,12 +2255,12 @@ mod tests {
             create_test_event(Some("2023-01-01T11:00:00Z".to_string()), None, None),
         ];
 
-        let sink = Arc::new(MockSink::new());
+        let sink = Arc::new(MockOutputs::new());
         let dropper = Arc::new(limiters::token_dropper::TokenDropper::default());
         let historical_cfg = router::HistoricalConfig::new(false, 1);
 
         process_events(
-            sink.clone(),
+            table(&sink),
             dropper,
             None,
             historical_cfg,
@@ -2229,7 +2275,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            sink.get_events().len(),
+            sink.get_payloads().len(),
             0,
             "non-historical batch must be fully dropped in Import mode"
         );
@@ -2250,12 +2296,12 @@ mod tests {
             None,
         )];
 
-        let sink = Arc::new(MockSink::new());
+        let sink = Arc::new(MockOutputs::new());
         let dropper = Arc::new(limiters::token_dropper::TokenDropper::default());
         let historical_cfg = router::HistoricalConfig::new(false, 1);
 
         process_events(
-            sink.clone(),
+            table(&sink),
             dropper,
             None,
             historical_cfg,
@@ -2269,11 +2315,11 @@ mod tests {
         .await
         .unwrap();
 
-        let captured = sink.get_events();
+        let captured = sink.get_payloads();
         assert_eq!(captured.len(), 1);
         assert_eq!(
-            captured[0].metadata.data_type,
-            DataType::AnalyticsHistorical
+            captured[0].address,
+            Address::Analytics(AnalyticsLane::Historical)
         );
     }
 
@@ -2295,13 +2341,13 @@ mod tests {
             None,
         )];
 
-        let sink = Arc::new(MockSink::new());
+        let sink = Arc::new(MockOutputs::new());
         let dropper = Arc::new(limiters::token_dropper::TokenDropper::default());
         let historical_cfg = router::HistoricalConfig::new(false, 1);
         let global_limiter = Arc::new(GlobalRateLimiter::mock_limiting(&["test_token:test_user"]));
 
         process_events(
-            sink.clone(),
+            table(&sink),
             dropper,
             None,
             historical_cfg,
@@ -2315,13 +2361,16 @@ mod tests {
         .await
         .unwrap();
 
-        let captured = sink.get_events();
+        let captured = sink.get_payloads();
         assert_eq!(captured.len(), 1);
-        assert!(
-            !captured[0].metadata.skip_person_processing,
+        assert_eq!(
+            captured[0].headers.force_disable_person_processing, None,
             "GRL must be skipped in Import mode — person processing must stay enabled"
         );
-        assert_eq!(captured[0].metadata.overflow_reason, None);
+        assert_eq!(
+            captured[0].address,
+            Address::Analytics(AnalyticsLane::Historical)
+        );
     }
 
     // ============ end-to-end pipeline -> real KafkaSinkBase tests ============
@@ -2329,7 +2378,7 @@ mod tests {
     // tests alone cover: stamp metadata in pipeline, ensure the real sink
     // reads the metadata and produces the expected topic, key, and headers.
 
-    use crate::sinks::kafka::{test_topics, KafkaSinkBase};
+    use crate::outputs::kafka::KafkaOutputsBase;
     use crate::sinks::producer::MockKafkaProducer;
 
     #[tokio::test]
@@ -2345,7 +2394,7 @@ mod tests {
         )];
 
         let producer = MockKafkaProducer::new();
-        let sink = Arc::new(KafkaSinkBase::with_producer(
+        let sink = Arc::new(KafkaOutputsBase::with_producer(
             producer.clone(),
             test_topics(),
         ));
@@ -2355,7 +2404,7 @@ mod tests {
         let limiter = build_limiter(10, 10, Some("test_token".to_string()), false);
 
         process_events(
-            sink,
+            table(&sink),
             dropper,
             None,
             historical_cfg,
@@ -2398,7 +2447,7 @@ mod tests {
         ];
 
         let producer = MockKafkaProducer::new();
-        let sink = Arc::new(KafkaSinkBase::with_producer(
+        let sink = Arc::new(KafkaOutputsBase::with_producer(
             producer.clone(),
             test_topics(),
         ));
@@ -2408,7 +2457,7 @@ mod tests {
         let limiter = build_limiter(1, 1, None, true);
 
         process_events(
-            sink,
+            table(&sink),
             dropper,
             None,
             historical_cfg,
@@ -2454,7 +2503,7 @@ mod tests {
         ];
 
         let producer = MockKafkaProducer::new();
-        let sink = Arc::new(KafkaSinkBase::with_producer(
+        let sink = Arc::new(KafkaOutputsBase::with_producer(
             producer.clone(),
             test_topics(),
         ));
@@ -2464,7 +2513,7 @@ mod tests {
         let limiter = build_limiter(1, 1, None, false);
 
         process_events(
-            sink,
+            table(&sink),
             dropper,
             None,
             historical_cfg,
@@ -2706,12 +2755,12 @@ mod tests {
         let context = create_test_context(now, None);
         let events = vec![build_heatmap_carrier_event(shape)];
 
-        let sink = Arc::new(MockSink::new());
+        let sink = Arc::new(MockOutputs::new());
         let dropper = Arc::new(limiters::token_dropper::TokenDropper::default());
         let historical_cfg = router::HistoricalConfig::new(false, 1);
 
         process_events(
-            sink.clone(),
+            table(&sink),
             dropper,
             None,
             historical_cfg,
@@ -2725,13 +2774,13 @@ mod tests {
         .await
         .unwrap();
 
-        let captured = sink.get_events();
+        let captured = sink.get_payloads();
         assert_eq!(captured.len(), 2, "should produce original + redirect");
 
         let original = &captured[0];
-        assert_eq!(original.event.event, "$pageview");
-        assert!(original.metadata.skip_heatmap_processing);
-        let orig_data: RawEvent = serde_json::from_str(&original.event.data).unwrap();
+        assert_eq!(event_of(original).event, "$pageview");
+        assert_eq!(original.headers.skip_heatmap_processing, Some(true));
+        let orig_data: RawEvent = serde_json::from_str(&event_of(original).data).unwrap();
         assert!(
             !orig_data.properties.contains_key("$heatmap_data"),
             "$heatmap_data must never be on the original (stripped if present, never added if not)"
@@ -2742,9 +2791,9 @@ mod tests {
         );
 
         let redirect = &captured[1];
-        assert_eq!(redirect.event.event, "$$heatmap");
-        assert_eq!(redirect.metadata.data_type, DataType::HeatmapMain);
-        assert!(!redirect.metadata.skip_heatmap_processing);
+        assert_eq!(event_of(redirect).event, "$$heatmap");
+        assert_eq!(redirect.address, Address::Heatmaps(BasicLane::Main));
+        assert_eq!(redirect.headers.skip_heatmap_processing, None);
     }
 
     #[tokio::test]
@@ -2756,12 +2805,12 @@ mod tests {
         event.event = "$$heatmap".to_string();
         let events = vec![event];
 
-        let sink = Arc::new(MockSink::new());
+        let sink = Arc::new(MockOutputs::new());
         let dropper = Arc::new(limiters::token_dropper::TokenDropper::default());
         let historical_cfg = router::HistoricalConfig::new(false, 1);
 
         process_events(
-            sink.clone(),
+            table(&sink),
             dropper,
             None,
             historical_cfg,
@@ -2775,14 +2824,14 @@ mod tests {
         .await
         .unwrap();
 
-        let captured = sink.get_events();
+        let captured = sink.get_payloads();
         assert_eq!(
             captured.len(),
             1,
             "$$heatmap events should not produce a redirect"
         );
-        assert_eq!(captured[0].metadata.data_type, DataType::HeatmapMain);
-        assert!(!captured[0].metadata.skip_heatmap_processing);
+        assert_eq!(captured[0].address, Address::Heatmaps(BasicLane::Main));
+        assert_eq!(captured[0].headers.skip_heatmap_processing, None);
     }
 
     #[tokio::test]
@@ -2795,12 +2844,12 @@ mod tests {
             None,
         )];
 
-        let sink = Arc::new(MockSink::new());
+        let sink = Arc::new(MockOutputs::new());
         let dropper = Arc::new(limiters::token_dropper::TokenDropper::default());
         let historical_cfg = router::HistoricalConfig::new(false, 1);
 
         process_events(
-            sink.clone(),
+            table(&sink),
             dropper,
             None,
             historical_cfg,
@@ -2814,9 +2863,9 @@ mod tests {
         .await
         .unwrap();
 
-        let captured = sink.get_events();
+        let captured = sink.get_payloads();
         assert_eq!(captured.len(), 1);
-        assert!(!captured[0].metadata.skip_heatmap_processing);
+        assert_eq!(captured[0].headers.skip_heatmap_processing, None);
     }
 
     /// End-to-end pipeline-to-kafka contract for the heatmap redirect: a
@@ -2839,7 +2888,7 @@ mod tests {
         let events = vec![event];
 
         let producer = MockKafkaProducer::new();
-        let sink = Arc::new(KafkaSinkBase::with_producer(
+        let sink = Arc::new(KafkaOutputsBase::with_producer(
             producer.clone(),
             test_topics(),
         ));
@@ -2847,7 +2896,7 @@ mod tests {
         let historical_cfg = router::HistoricalConfig::new(false, 1);
 
         process_events(
-            sink,
+            table(&sink),
             dropper,
             None,
             historical_cfg,

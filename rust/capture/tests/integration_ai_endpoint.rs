@@ -1,18 +1,17 @@
 #[path = "common/integration_utils.rs"]
 mod integration_utils;
 
-use async_trait::async_trait;
 use axum::http::StatusCode;
 use axum::Router;
 use axum_test_helper::TestClient;
 use capture::ai_s3::{BlobStorage, MockBlobStorage};
-use capture::api::CaptureError;
 use capture::config::{AiRouting, CaptureMode};
+use capture::outputs::testing::MockOutputs;
+use capture::outputs::AddressedPayload;
+use capture::pipeline::{Address, AnalyticsLane};
 use capture::quota_limiters::CaptureQuotaLimiter;
-use capture::router::router;
-use capture::sinks::Event;
+use capture::router::ai_router as build_ai_router;
 use capture::time::TimeSource;
-use capture::v0_request::{OverflowReason, ProcessedEvent};
 use chrono::{DateTime, TimeZone, Utc};
 use common_redis::MockRedisClient;
 use futures::StreamExt;
@@ -48,50 +47,38 @@ impl TimeSource for FixedTime {
     }
 }
 
-// Simple memory sink for tests
-#[derive(Clone, Default)]
-struct TestSink;
-
-#[async_trait]
-impl Event for TestSink {
-    async fn send(&self, _event: ProcessedEvent) -> Result<(), CaptureError> {
-        Ok(())
-    }
-
-    async fn send_batch(&self, _events: Vec<ProcessedEvent>) -> Result<(), CaptureError> {
-        Ok(())
-    }
+/// Deserialize a captured payload back into the event it carries.
+fn captured(p: &AddressedPayload) -> common_types::CapturedEvent {
+    serde_json::from_slice(&p.payload).expect("payload must deserialize")
 }
 
-// Capturing sink for Kafka tests - stores events in memory
-#[derive(Clone)]
+/// Capturing produce surface: the crate's public [`MockOutputs`] runs the
+/// real prep path (lane resolution, serialization, headers), so assertions
+/// see the wire outcome. This wrapper keeps the old capturing-sink API.
+#[derive(Clone, Default)]
 struct CapturingSink {
-    events: Arc<tokio::sync::Mutex<Vec<ProcessedEvent>>>,
+    outputs: MockOutputs,
 }
 
 impl CapturingSink {
     fn new() -> Self {
-        Self {
-            events: Arc::new(tokio::sync::Mutex::new(Vec::new())),
-        }
+        Self::default()
     }
 
-    async fn get_events(&self) -> Vec<ProcessedEvent> {
-        self.events.lock().await.clone()
+    async fn get_events(&self) -> Vec<AddressedPayload> {
+        self.outputs.get_payloads()
     }
 }
 
-#[async_trait]
-impl Event for CapturingSink {
-    async fn send(&self, event: ProcessedEvent) -> Result<(), CaptureError> {
-        self.events.lock().await.push(event);
-        Ok(())
-    }
-
-    async fn send_batch(&self, events: Vec<ProcessedEvent>) -> Result<(), CaptureError> {
-        self.events.lock().await.extend(events);
-        Ok(())
-    }
+fn test_outputs(sink: &CapturingSink) -> Arc<capture::outputs::AnalyticsFamilyOutputs> {
+    let row = || Arc::new(sink.outputs.clone());
+    Arc::new(capture::outputs::AnalyticsFamilyOutputs {
+        analytics: row(),
+        ai: row(),
+        heatmaps: row(),
+        warnings: row(),
+        error_tracking: row(),
+    })
 }
 
 // Helper to build multipart form and send request
@@ -153,7 +140,7 @@ fn create_ai_event_form(event_name: &str, distinct_id: &str, properties: Value) 
 fn setup_ai_test_router() -> Router {
     let (readiness, liveness, _monitor) = test_lifecycle_handlers();
 
-    let sink = TestSink;
+    let sink = CapturingSink::new();
     let timesource = FixedTime {
         time: DateTime::parse_from_rfc3339(DEFAULT_TEST_TIME)
             .expect("Invalid fixed time format")
@@ -167,11 +154,11 @@ fn setup_ai_test_router() -> Router {
     let quota_limiter =
         CaptureQuotaLimiter::new(&cfg, redis.clone(), Duration::from_secs(60 * 60 * 24 * 7));
 
-    router(
+    build_ai_router(
         timesource,
         readiness,
         liveness,
-        Arc::new(sink),
+        test_outputs(&sink),
         redis,
         None,
         quota_limiter,
@@ -1634,11 +1621,11 @@ fn setup_ai_test_router_with_capturing_sink() -> (Router, CapturingSink) {
     let quota_limiter =
         CaptureQuotaLimiter::new(&cfg, redis.clone(), Duration::from_secs(60 * 60 * 24 * 7));
 
-    let router = router(
+    let router = build_ai_router(
         timesource,
         readiness,
         liveness,
-        Arc::new(sink),
+        test_outputs(&sink),
         redis,
         None,
         quota_limiter,
@@ -1722,7 +1709,7 @@ async fn test_ai_event_published_to_kafka() {
     let event = &events[0];
 
     // Verify event UUID
-    let event_json: serde_json::Value = serde_json::from_str(&event.event.data).unwrap();
+    let event_json: serde_json::Value = serde_json::from_str(&captured(event).data).unwrap();
     assert_eq!(event_json["uuid"], event_uuid);
     assert_eq!(event_json["event"], "$ai_generation");
     assert_eq!(event_json["distinct_id"], "test_user");
@@ -1794,7 +1781,7 @@ async fn test_ai_event_with_blobs_published_with_s3_placeholders() {
     );
 
     let event = &events[0];
-    let event_json: serde_json::Value = serde_json::from_str(&event.event.data).unwrap();
+    let event_json: serde_json::Value = serde_json::from_str(&captured(event).data).unwrap();
 
     // Verify properties contain S3 URLs from mock blob storage
     let props = event_json["properties"].as_object().unwrap();
@@ -1940,7 +1927,7 @@ async fn test_ai_event_with_multiple_blobs_sequential_ranges() {
     assert_eq!(events.len(), 1);
 
     let event = &events[0];
-    let event_json: serde_json::Value = serde_json::from_str(&event.event.data).unwrap();
+    let event_json: serde_json::Value = serde_json::from_str(&captured(event).data).unwrap();
     let props = event_json["properties"].as_object().unwrap();
 
     // Extract all URLs
@@ -2027,7 +2014,7 @@ async fn test_ai_event_metadata_preserved_in_kafka() {
     assert_eq!(events.len(), 1);
 
     let event = &events[0];
-    let event_json: serde_json::Value = serde_json::from_str(&event.event.data).unwrap();
+    let event_json: serde_json::Value = serde_json::from_str(&captured(event).data).unwrap();
 
     // Verify all metadata is preserved
     assert_eq!(event_json["uuid"], event_uuid);
@@ -2094,7 +2081,7 @@ async fn test_ai_event_with_ignore_sent_at_true() {
     assert_eq!(events.len(), 1);
 
     let event = &events[0];
-    let computed_timestamp = event.metadata.computed_timestamp.unwrap();
+    let computed_timestamp = captured(event).timestamp;
 
     // Should use the event timestamp directly without clock skew correction
     let expected = DateTime::parse_from_rfc3339(event_timestamp)
@@ -2155,7 +2142,7 @@ async fn test_ai_event_with_ignore_sent_at_false() {
     assert_eq!(events.len(), 1);
 
     let event = &events[0];
-    let computed_timestamp = event.metadata.computed_timestamp.unwrap();
+    let computed_timestamp = captured(event).timestamp;
 
     // With clock skew correction:
     // computed = now + (timestamp - sent_at)
@@ -2221,7 +2208,7 @@ async fn test_ai_event_without_ignore_sent_at_defaults_to_false() {
     assert_eq!(events.len(), 1);
 
     let event = &events[0];
-    let computed_timestamp = event.metadata.computed_timestamp.unwrap();
+    let computed_timestamp = captured(event).timestamp;
 
     // Should apply clock skew correction by default
     let expected = chrono::Utc
@@ -2282,7 +2269,8 @@ async fn test_ai_event_ip_defaults_to_localhost_in_tests() {
 
     let event = &events[0];
     assert_eq!(
-        event.event.ip, "127.0.0.1",
+        captured(event).ip,
+        "127.0.0.1",
         "IP address should default to 127.0.0.1 when ConnectInfo is not available"
     );
 }
@@ -2332,12 +2320,13 @@ async fn test_ai_event_ip_redacted_for_internal_events() {
 
     let event = &events[0];
     assert_eq!(
-        event.event.ip, "127.0.0.1",
+        captured(event).ip,
+        "127.0.0.1",
         "IP address should be redacted to 127.0.0.1 for events with capture_internal property"
     );
 
     // Verify the capture_internal property is preserved
-    let event_json: serde_json::Value = serde_json::from_str(&event.event.data).unwrap();
+    let event_json: serde_json::Value = serde_json::from_str(&captured(event).data).unwrap();
     let props = event_json["properties"].as_object().unwrap();
     assert_eq!(props["capture_internal"], true);
 }
@@ -2393,7 +2382,7 @@ async fn test_ai_event_with_invalid_sent_at_skips_clock_skew_correction() {
     assert_eq!(events.len(), 1);
 
     let event = &events[0];
-    let computed_timestamp = event.metadata.computed_timestamp.unwrap();
+    let computed_timestamp = captured(event).timestamp;
 
     // Should use the event timestamp directly without clock skew correction
     // (same behavior as if sent_at was missing)
@@ -2453,7 +2442,7 @@ async fn test_ai_event_without_sent_at_uses_event_timestamp() {
     assert_eq!(events.len(), 1);
 
     let event = &events[0];
-    let computed_timestamp = event.metadata.computed_timestamp.unwrap();
+    let computed_timestamp = captured(event).timestamp;
 
     // Should use the event timestamp directly
     let expected = DateTime::parse_from_rfc3339(event_timestamp)
@@ -2513,7 +2502,7 @@ async fn test_ai_event_with_valid_sent_at_applies_clock_skew_correction() {
     assert_eq!(events.len(), 1);
 
     let event = &events[0];
-    let computed_timestamp = event.metadata.computed_timestamp.unwrap();
+    let computed_timestamp = captured(event).timestamp;
 
     // With clock skew correction:
     // computed = now + (timestamp - sent_at)
@@ -2553,11 +2542,11 @@ fn setup_ai_test_router_with_token_dropper(token_dropper: TokenDropper) -> (Rout
     let quota_limiter =
         CaptureQuotaLimiter::new(&cfg, redis.clone(), Duration::from_secs(60 * 60 * 24 * 7));
 
-    let router = router(
+    let router = build_ai_router(
         timesource,
         readiness,
         liveness,
-        Arc::new(sink),
+        test_outputs(&sink),
         redis,
         None,
         quota_limiter,
@@ -2767,11 +2756,11 @@ fn setup_ai_test_router_with_llm_quota_limited(token: &str) -> (Router, Capturin
     let quota_limiter = CaptureQuotaLimiter::new(&cfg, redis.clone(), Duration::from_secs(60))
         .add_scoped_limiter(QuotaResource::LLMEvents, is_llm_event);
 
-    let router = router(
+    let router = build_ai_router(
         timesource,
         readiness,
         liveness,
-        Arc::new(sink),
+        test_outputs(&sink),
         redis,
         None,
         quota_limiter,
@@ -2926,11 +2915,11 @@ fn setup_ai_test_router_with_overflow_limiter(
     let quota_limiter =
         CaptureQuotaLimiter::new(&cfg, redis.clone(), Duration::from_secs(60 * 60 * 24 * 7));
 
-    let router = router(
+    let router = build_ai_router(
         timesource,
         readiness,
         liveness,
-        Arc::new(sink),
+        test_outputs(&sink),
         redis,
         None,
         quota_limiter,
@@ -2994,13 +2983,14 @@ async fn test_ai_event_with_hot_key_stamps_force_limited_reason() {
 
     let event = &events[0];
     assert_eq!(
-        event.metadata.overflow_reason,
-        Some(OverflowReason::ForceLimited),
-        "hot key must be stamped ForceLimited so the sink routes to overflow"
+        event.address,
+        Address::Analytics(AnalyticsLane::Overflow),
+        "hot key must be rerouted to overflow (ForceLimited)"
     );
-    assert!(
-        event.metadata.skip_person_processing,
-        "ForceLimited implies skip_person_processing so the header is set"
+    assert_eq!(
+        event.headers.force_disable_person_processing,
+        Some(true),
+        "ForceLimited implies person processing disabled via header"
     );
 }
 
@@ -3026,8 +3016,8 @@ async fn test_ai_event_with_cold_key_leaves_overflow_reason_none() {
 
     let events = sink.get_events().await;
     assert_eq!(events.len(), 1);
-    assert_eq!(events[0].metadata.overflow_reason, None);
-    assert!(!events[0].metadata.skip_person_processing);
+    assert_eq!(events[0].address, Address::Analytics(AnalyticsLane::Main));
+    assert_eq!(events[0].headers.force_disable_person_processing, None);
 }
 
 #[tokio::test]
@@ -3046,7 +3036,7 @@ async fn test_ai_endpoint_without_overflow_limiter_is_parity_with_pre_refactor()
 
     let events = sink.get_events().await;
     assert_eq!(events.len(), 1);
-    assert_eq!(events[0].metadata.overflow_reason, None);
+    assert_eq!(events[0].address, Address::Analytics(AnalyticsLane::Main));
 }
 
 // ============================================================================
@@ -3069,11 +3059,11 @@ fn ai_router(
             .unwrap()
             .with_timezone(&Utc),
     };
-    let router = router(
+    let router = build_ai_router(
         timesource,
         readiness,
         liveness,
-        Arc::new(sink),
+        test_outputs(&sink),
         redis,
         None,
         quota_limiter,
@@ -3195,7 +3185,7 @@ async fn test_ai_endpoint_verified_gateway_event_bypasses_quota_and_is_stamped()
         1,
         "verified gateway event must bypass the LLM quota limiter"
     );
-    let data: Value = serde_json::from_str(&events[0].event.data).unwrap();
+    let data: Value = serde_json::from_str(&captured(&events[0]).data).unwrap();
     assert_eq!(data["properties"]["$ai_gateway_verified"], json!(true));
     assert_eq!(
         data["properties"]["$ai_gateway_request_id"],
@@ -3228,7 +3218,7 @@ async fn test_ai_endpoint_forged_marker_is_stripped() {
 
     let events = sink.get_events().await;
     assert_eq!(events.len(), 1);
-    let data: Value = serde_json::from_str(&events[0].event.data).unwrap();
+    let data: Value = serde_json::from_str(&captured(&events[0]).data).unwrap();
     assert!(
         data["properties"].get("$ai_gateway_verified").is_none(),
         "a forged $ai_gateway_verified with an invalid signature must be stripped"

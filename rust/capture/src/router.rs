@@ -18,9 +18,10 @@ use crate::ai_s3::BlobStorage;
 use crate::event_restrictions::EventRestrictionService;
 use crate::global_rate_limiter::GlobalRateLimiter;
 use crate::otel;
+use crate::outputs::{PublishesAi, PublishesAnalyticsFamily, PublishesSessionReplay};
 use crate::test_endpoint;
 use crate::v0_request::DataType;
-use crate::{ai_endpoint, sinks, time::TimeSource, v0_endpoint};
+use crate::{ai_endpoint, time::TimeSource, v0_endpoint};
 use common_ingestion_warnings::WarningEmitter;
 use common_redis::Client;
 use limiters::overflow::OverflowLimiter;
@@ -36,9 +37,11 @@ const EVENT_BODY_SIZE: usize = 2 * 1024 * 1024; // 2MB
 pub const BATCH_BODY_SIZE: usize = 20 * 1024 * 1024; // 20MB, up from the default 2MB used for normal event payloads
 const RECORDING_BODY_SIZE: usize = 25 * 1024 * 1024; // 25MB, up from the default 2MB used for normal event payloads
 
-#[derive(Clone)]
-pub struct State {
-    pub sink: Arc<dyn sinks::Event + Send + Sync>,
+pub struct State<T> {
+    /// The produce surface: pipelines publish through the deployment's
+    /// output table, whose type carries exactly the pipelines this
+    /// deployment runs (the capability traits handlers bound on).
+    pub outputs: Arc<T>,
     pub timesource: Arc<dyn TimeSource + Send + Sync>,
     pub redis: Arc<dyn Client + Send + Sync>,
     pub global_rate_limiter_token_distinctid: Option<Arc<GlobalRateLimiter>>,
@@ -90,14 +93,15 @@ pub struct State {
     pub replay_overflow_limiter: Option<Arc<RedisLimiter>>,
     /// V1 sink router for the new capture analytics pipeline.
     /// When present, the v1 analytics handler publishes events through this.
-    pub v1_sink_router: Option<Arc<crate::v1::sinks::Router>>,
+    pub v1_sink_router: Option<Arc<crate::v1::sinks::OutputsRouter>>,
     /// Routing policy for diverting `$ai_*` events to the dedicated AI topic
     /// (`CAPTURE_ANALYTICS_AI_EVENTS_TOPIC`), derived from `CAPTURE_ANALYTICS_AI_EVENTS_MODE` and
     /// `CAPTURE_ANALYTICS_AI_EVENTS_ALLOWLIST_TOKENS`. `Primary` keeps everything on the
     /// analytics main topic; the other modes divert per batch token, in both
-    /// the v0 pipeline (via `DataType::AiEvents`, mapped to the topic in the
-    /// kafka sink) and the v1 pipeline (via `Destination::AiEvents`, mapped
-    /// via the `topic_ai` injected into each sink config at setup).
+    /// the v0 pipeline (via `DataType::AiEvents`, resolved to the AI pipeline's
+    /// main lane by the outputs layer) and the v1 pipeline (via
+    /// `Destination::AiEvents`, bridged onto the same metadata by the boundary
+    /// mapping).
     pub ai_routing: AiRouting,
     /// Whether the AI overflow valve is armed (`CAPTURE_ANALYTICS_AI_EVENTS_OVERFLOW_TOPIC` is
     /// set). Gates overflow stamping for the AI lane in both pipelines: when
@@ -115,6 +119,40 @@ pub struct State {
     /// (legacy and v1) so mode-specific policy — Import skips the global rate
     /// limiter and drops non-historical batches — lives with the pipeline.
     pub capture_mode: CaptureMode,
+}
+
+impl<T> Clone for State<T> {
+    fn clone(&self) -> Self {
+        Self {
+            outputs: Arc::clone(&self.outputs),
+            timesource: self.timesource.clone(),
+            redis: self.redis.clone(),
+            global_rate_limiter_token_distinctid: self.global_rate_limiter_token_distinctid.clone(),
+            quota_limiter: self.quota_limiter.clone(),
+            token_dropper: self.token_dropper.clone(),
+            event_restriction_service: self.event_restriction_service.clone(),
+            event_payload_size_limit: self.event_payload_size_limit,
+            historical_cfg: self.historical_cfg,
+            is_mirror_deploy: self.is_mirror_deploy,
+            verbose_sample_percent: self.verbose_sample_percent,
+            ai_max_sum_of_parts_bytes: self.ai_max_sum_of_parts_bytes,
+            ai_blob_storage: self.ai_blob_storage.clone(),
+            body_chunk_read_timeout: self.body_chunk_read_timeout,
+            body_read_chunk_size_kb: self.body_read_chunk_size_kb,
+            capture_v1_max_compressed_body_bytes: self.capture_v1_max_compressed_body_bytes,
+            capture_v1_max_decompressed_body_bytes: self.capture_v1_max_decompressed_body_bytes,
+            overflow_limiter: self.overflow_limiter.clone(),
+            ai_events_overflow_limiter: self.ai_events_overflow_limiter.clone(),
+            replay_overflow_limiter: self.replay_overflow_limiter.clone(),
+            v1_sink_router: self.v1_sink_router.clone(),
+            capture_v1_scatter_gather_min_batch: self.capture_v1_scatter_gather_min_batch,
+            ai_gateway_signing_secret: self.ai_gateway_signing_secret.clone(),
+            ai_routing: self.ai_routing.clone(),
+            ai_events_overflow_enabled: self.ai_events_overflow_enabled,
+            ingestion_warning_emitter: self.ingestion_warning_emitter.clone(),
+            capture_mode: self.capture_mode,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -153,12 +191,46 @@ async fn index() -> &'static str {
     "capture"
 }
 
+/// `$ai_*` batch ingress: the generic batch handler on a dedicated path so
+/// the ingress layer can route it independently of `/batch`. Mounted by
+/// [`ai_router`] (capture-ai) and, for Import deployments only, by [`router`]
+/// so AI historical backfills reach the gated batch handler.
+fn ai_batch_router<T: PublishesAnalyticsFamily>() -> Router<State<T>> {
+    Router::new()
+        .route(
+            "/i/v0/ai/batch",
+            post(v0_endpoint::event)
+                .get(v0_endpoint::event)
+                .options(v0_endpoint::options),
+        )
+        .route(
+            "/i/v0/ai/batch/",
+            post(v0_endpoint::event)
+                .get(v0_endpoint::event)
+                .options(v0_endpoint::options),
+        )
+        .layer(DefaultBodyLimit::max(BATCH_BODY_SIZE))
+}
+
+/// Router for an Events or Import deployment: mounts the analytics-family
+/// ingress (`/capture`, `/batch`, `/e`). AI ingress is not mounted here — the
+/// ingress layer routes all `/i/v0/ai*` paths exclusively to capture-ai
+/// deployments (see charts contour routing), which use [`ai_router`] — except
+/// `/i/v0/ai/batch` on Import, which rides the gated batch handler for AI
+/// historical backfills. The outputs table type must prove it publishes the
+/// analytics family (which includes the ai row: `$ai_*` events still arrive
+/// via `/capture` from SDKs) — mounting these routes on a replay table is a
+/// compile error.
 #[allow(clippy::too_many_arguments)]
-pub fn router<TZ: TimeSource + Send + Sync + 'static, R: Client + Send + Sync + 'static>(
+pub fn router<
+    TZ: TimeSource + Send + Sync + 'static,
+    R: Client + Send + Sync + 'static,
+    T: PublishesAnalyticsFamily,
+>(
     timesource: TZ,
     readiness: ReadinessHandler,
     liveness: LivenessHandler,
-    sink: Arc<dyn sinks::Event + Send + Sync>,
+    outputs: Arc<T>,
     redis: Arc<R>,
     global_rate_limiter_token_distinctid: Option<Arc<GlobalRateLimiter>>,
     quota_limiter: CaptureQuotaLimiter,
@@ -182,7 +254,7 @@ pub fn router<TZ: TimeSource + Send + Sync + 'static, R: Client + Send + Sync + 
     overflow_limiter: Option<Arc<OverflowLimiter>>,
     ai_events_overflow_limiter: Option<Arc<OverflowLimiter>>,
     replay_overflow_limiter: Option<Arc<RedisLimiter>>,
-    v1_sink_router: Option<Arc<crate::v1::sinks::Router>>,
+    v1_sink_router: Option<Arc<crate::v1::sinks::OutputsRouter>>,
     capture_v1_scatter_gather_min_batch: usize,
     ai_gateway_signing_secret: Option<String>,
     ai_routing: AiRouting,
@@ -190,7 +262,7 @@ pub fn router<TZ: TimeSource + Send + Sync + 'static, R: Client + Send + Sync + 
     ingestion_warning_emitter: Option<Arc<dyn WarningEmitter>>,
 ) -> Router {
     let state = State {
-        sink,
+        outputs,
         timesource: Arc::new(timesource),
         redis,
         global_rate_limiter_token_distinctid,
@@ -254,20 +326,6 @@ pub fn router<TZ: TimeSource + Send + Sync + 'static, R: Client + Send + Sync + 
         )
         .route(
             "/batch/",
-            post(v0_endpoint::event)
-                .get(v0_endpoint::event)
-                .options(v0_endpoint::options),
-        )
-        // `$ai_*` events: same batch handler, dedicated path so the ingress can route
-        // them to the capture-ai deployment and keep AI/analytics workloads isolated.
-        .route(
-            "/i/v0/ai/batch",
-            post(v0_endpoint::event)
-                .get(v0_endpoint::event)
-                .options(v0_endpoint::options),
-        )
-        .route(
-            "/i/v0/ai/batch/",
             post(v0_endpoint::event)
                 .get(v0_endpoint::event)
                 .options(v0_endpoint::options),
@@ -354,20 +412,151 @@ pub fn router<TZ: TimeSource + Send + Sync + 'static, R: Client + Send + Sync + 
             }),
         );
 
-    let recordings_router = Router::new()
+    let mut router = Router::new()
+        .merge(batch_router)
+        .merge(event_router)
+        .merge(test_router);
+
+    // Import ingests AI historical backfills through the gated batch handler:
+    // /i/v0/ai/batch dispatches to v0_endpoint::event, which applies the
+    // Import gates (historical-only drop, GRL bypass). The ai/otel handlers
+    // hardcode `historical_migration: false`, so they would sidestep both
+    // gates and stay unmounted — live AI ingress belongs exclusively to the
+    // capture-ai deployment's [`ai_router`].
+    if capture_mode == CaptureMode::Import {
+        router = router.merge(ai_batch_router());
+    }
+
+    // The v1 analytics endpoint is only routable when a v1 sink is
+    // configured. Without a sink the handler can't publish, so we keep
+    // the path unregistered (404) rather than advertising an endpoint
+    // that can only ever return 503. This also isolates the route to
+    // deployments that opt in via CAPTURE_V1_SINKS.
+    let v1_config = state
+        .v1_sink_router
+        .is_some()
+        .then_some(crate::v1::router::RouterConfig {
+            concurrency_limit,
+            max_compressed_body_bytes: state.capture_v1_max_compressed_body_bytes,
+        });
+
+    finalize(
+        router,
+        state,
+        status_router,
+        cors,
+        concurrency_limit,
+        v1_config,
+        metrics,
+        capture_mode,
+        deploy_role,
+    )
+}
+
+/// Router for an Ai deployment: mounts the AI ingress only — `/i/v0/ai`
+/// (multipart), `/i/v0/ai/otel`, and `/i/v0/ai/batch` — matching the ingress
+/// layer, which routes these paths exclusively to capture-ai. The batch path
+/// rides the generic batch handler, so the table must still publish the full
+/// analytics family (a stray non-`$ai_*` event publishes to its own row,
+/// exactly as before); the AI handlers themselves demand only
+/// [`PublishesAi`]. Slimming this deployment to an ai-only table means
+/// rejecting non-AI events on the batch path — a deliberate product change,
+/// not a refactor.
+#[allow(clippy::too_many_arguments)]
+pub fn ai_router<
+    TZ: TimeSource + Send + Sync + 'static,
+    R: Client + Send + Sync + 'static,
+    T: PublishesAnalyticsFamily + PublishesAi,
+>(
+    timesource: TZ,
+    readiness: ReadinessHandler,
+    liveness: LivenessHandler,
+    outputs: Arc<T>,
+    redis: Arc<R>,
+    global_rate_limiter_token_distinctid: Option<Arc<GlobalRateLimiter>>,
+    quota_limiter: CaptureQuotaLimiter,
+    token_dropper: TokenDropper,
+    event_restriction_service: Option<EventRestrictionService>,
+    metrics: bool,
+    capture_mode: CaptureMode,
+    deploy_role: String,
+    concurrency_limit: Option<usize>,
+    event_payload_size_limit: usize,
+    enable_historical_rerouting: bool,
+    historical_rerouting_threshold_days: i64,
+    is_mirror_deploy: bool,
+    verbose_sample_percent: f32,
+    ai_max_sum_of_parts_bytes: usize,
+    ai_blob_storage: Option<Arc<dyn BlobStorage>>,
+    body_chunk_read_timeout_ms: Option<u64>,
+    body_read_chunk_size_kb: usize,
+    capture_v1_max_compressed_body_bytes: usize,
+    capture_v1_max_decompressed_body_bytes: usize,
+    overflow_limiter: Option<Arc<OverflowLimiter>>,
+    ai_events_overflow_limiter: Option<Arc<OverflowLimiter>>,
+    replay_overflow_limiter: Option<Arc<RedisLimiter>>,
+    v1_sink_router: Option<Arc<crate::v1::sinks::OutputsRouter>>,
+    capture_v1_scatter_gather_min_batch: usize,
+    ai_gateway_signing_secret: Option<String>,
+    ai_routing: AiRouting,
+    ai_events_overflow_enabled: bool,
+    ingestion_warning_emitter: Option<Arc<dyn WarningEmitter>>,
+) -> Router {
+    let state = State {
+        outputs,
+        timesource: Arc::new(timesource),
+        redis,
+        global_rate_limiter_token_distinctid,
+        quota_limiter: Arc::new(quota_limiter),
+        event_payload_size_limit,
+        token_dropper: Arc::new(token_dropper),
+        event_restriction_service,
+        historical_cfg: HistoricalConfig::new(
+            enable_historical_rerouting,
+            historical_rerouting_threshold_days,
+        ),
+        is_mirror_deploy,
+        verbose_sample_percent,
+        ai_max_sum_of_parts_bytes,
+        ai_blob_storage,
+        body_chunk_read_timeout: body_chunk_read_timeout_ms.map(Duration::from_millis),
+        body_read_chunk_size_kb,
+        capture_v1_max_compressed_body_bytes,
+        capture_v1_max_decompressed_body_bytes,
+        overflow_limiter,
+        ai_events_overflow_limiter,
+        replay_overflow_limiter,
+        v1_sink_router,
+        capture_v1_scatter_gather_min_batch,
+        ai_gateway_signing_secret,
+        ai_routing,
+        ai_events_overflow_enabled,
+        ingestion_warning_emitter,
+        capture_mode,
+    };
+
+    let cors = CorsLayer::new()
+        .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
+        .allow_headers(AllowHeaders::mirror_request())
+        .allow_credentials(true)
+        .allow_origin(AllowOrigin::mirror_request());
+
+    let status_router = Router::new()
+        .route("/", get(index))
         .route(
-            "/s",
-            post(v0_endpoint::recording)
-                .get(v0_endpoint::recording)
-                .options(v0_endpoint::options),
+            "/_readiness",
+            get(move || {
+                let r = readiness.clone();
+                async move { r.check().await }
+            }),
         )
         .route(
-            "/s/",
-            post(v0_endpoint::recording)
-                .get(v0_endpoint::recording)
-                .options(v0_endpoint::options),
-        )
-        .layer(DefaultBodyLimit::max(RECORDING_BODY_SIZE));
+            "/_liveness",
+            get(move || {
+                let l = liveness.clone();
+                async move { l.check() }
+            }),
+        );
 
     // AI endpoint body limit is 110% of max sum of parts to account for multipart overhead
     let ai_body_limit = (state.ai_max_sum_of_parts_bytes as f64 * 1.1) as usize;
@@ -394,26 +583,172 @@ pub fn router<TZ: TimeSource + Send + Sync + 'static, R: Client + Send + Sync + 
         )
         .layer(DefaultBodyLimit::max(otel::OTEL_BODY_SIZE));
 
-    let mut router = match capture_mode {
-        CaptureMode::Events | CaptureMode::Ai => Router::new()
-            .merge(batch_router)
-            .merge(event_router)
-            .merge(test_router)
-            .merge(ai_router)
-            .merge(otel_router),
-        // Import must not register ai_router/otel_router: those handlers build
-        // their own ProcessingContext with historical_migration: false, so they
-        // sidestep both Import gates (historical-only drop and GRL bypass) and
-        // would return a false 200 for events this deployment silently discards.
-        // The /i/v0/ai/batch path stays reachable via batch_router, which
-        // dispatches to the gated v0_endpoint::event handler.
-        CaptureMode::Import => Router::new()
-            .merge(batch_router)
-            .merge(event_router)
-            .merge(test_router),
-        CaptureMode::Recordings => Router::new().merge(recordings_router),
+    let router = Router::new()
+        .merge(ai_batch_router())
+        .merge(ai_router)
+        .merge(otel_router);
+
+    let v1_config = state
+        .v1_sink_router
+        .is_some()
+        .then_some(crate::v1::router::RouterConfig {
+            concurrency_limit,
+            max_compressed_body_bytes: state.capture_v1_max_compressed_body_bytes,
+        });
+
+    finalize(
+        router,
+        state,
+        status_router,
+        cors,
+        concurrency_limit,
+        v1_config,
+        metrics,
+        capture_mode,
+        deploy_role,
+    )
+}
+
+/// Router for a Recordings deployment: mounts the replay ingress (`/s`). The
+/// outputs table type must prove it publishes the replay pipeline.
+#[allow(clippy::too_many_arguments)]
+pub fn session_replay_router<
+    TZ: TimeSource + Send + Sync + 'static,
+    R: Client + Send + Sync + 'static,
+    T: PublishesSessionReplay,
+>(
+    timesource: TZ,
+    readiness: ReadinessHandler,
+    liveness: LivenessHandler,
+    outputs: Arc<T>,
+    redis: Arc<R>,
+    global_rate_limiter_token_distinctid: Option<Arc<GlobalRateLimiter>>,
+    quota_limiter: CaptureQuotaLimiter,
+    token_dropper: TokenDropper,
+    event_restriction_service: Option<EventRestrictionService>,
+    metrics: bool,
+    capture_mode: CaptureMode,
+    deploy_role: String,
+    concurrency_limit: Option<usize>,
+    event_payload_size_limit: usize,
+    enable_historical_rerouting: bool,
+    historical_rerouting_threshold_days: i64,
+    is_mirror_deploy: bool,
+    verbose_sample_percent: f32,
+    ai_max_sum_of_parts_bytes: usize,
+    ai_blob_storage: Option<Arc<dyn BlobStorage>>,
+    body_chunk_read_timeout_ms: Option<u64>,
+    body_read_chunk_size_kb: usize,
+    capture_v1_max_compressed_body_bytes: usize,
+    capture_v1_max_decompressed_body_bytes: usize,
+    overflow_limiter: Option<Arc<OverflowLimiter>>,
+    ai_events_overflow_limiter: Option<Arc<OverflowLimiter>>,
+    replay_overflow_limiter: Option<Arc<RedisLimiter>>,
+    v1_sink_router: Option<Arc<crate::v1::sinks::OutputsRouter>>,
+    capture_v1_scatter_gather_min_batch: usize,
+    ai_gateway_signing_secret: Option<String>,
+    ai_routing: AiRouting,
+    ai_events_overflow_enabled: bool,
+    ingestion_warning_emitter: Option<Arc<dyn WarningEmitter>>,
+) -> Router {
+    let state = State {
+        outputs,
+        timesource: Arc::new(timesource),
+        redis,
+        global_rate_limiter_token_distinctid,
+        quota_limiter: Arc::new(quota_limiter),
+        event_payload_size_limit,
+        token_dropper: Arc::new(token_dropper),
+        event_restriction_service,
+        historical_cfg: HistoricalConfig::new(
+            enable_historical_rerouting,
+            historical_rerouting_threshold_days,
+        ),
+        is_mirror_deploy,
+        verbose_sample_percent,
+        ai_max_sum_of_parts_bytes,
+        ai_blob_storage,
+        body_chunk_read_timeout: body_chunk_read_timeout_ms.map(Duration::from_millis),
+        body_read_chunk_size_kb,
+        capture_v1_max_compressed_body_bytes,
+        capture_v1_max_decompressed_body_bytes,
+        overflow_limiter,
+        ai_events_overflow_limiter,
+        replay_overflow_limiter,
+        v1_sink_router,
+        capture_v1_scatter_gather_min_batch,
+        ai_gateway_signing_secret,
+        ai_routing,
+        ai_events_overflow_enabled,
+        ingestion_warning_emitter,
+        capture_mode,
     };
 
+    let cors = CorsLayer::new()
+        .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
+        .allow_headers(AllowHeaders::mirror_request())
+        .allow_credentials(true)
+        .allow_origin(AllowOrigin::mirror_request());
+
+    let status_router = Router::new()
+        .route("/", get(index))
+        .route(
+            "/_readiness",
+            get(move || {
+                let r = readiness.clone();
+                async move { r.check().await }
+            }),
+        )
+        .route(
+            "/_liveness",
+            get(move || {
+                let l = liveness.clone();
+                async move { l.check() }
+            }),
+        );
+
+    let recordings_router = Router::new()
+        .route(
+            "/s",
+            post(v0_endpoint::recording)
+                .get(v0_endpoint::recording)
+                .options(v0_endpoint::options),
+        )
+        .route(
+            "/s/",
+            post(v0_endpoint::recording)
+                .get(v0_endpoint::recording)
+                .options(v0_endpoint::options),
+        )
+        .layer(DefaultBodyLimit::max(RECORDING_BODY_SIZE));
+
+    finalize(
+        Router::new().merge(recordings_router),
+        state,
+        status_router,
+        cors,
+        concurrency_limit,
+        None,
+        metrics,
+        capture_mode,
+        deploy_role,
+    )
+}
+
+/// Shared tail assembly: concurrency cap, health routes outside it, legacy
+/// CORS, optional v1 merge, tracing, and the metrics route.
+#[allow(clippy::too_many_arguments)]
+fn finalize<T: Send + Sync + 'static>(
+    mut router: Router<State<T>>,
+    state: State<T>,
+    status_router: Router<State<T>>,
+    cors: CorsLayer,
+    concurrency_limit: Option<usize>,
+    v1_config: Option<crate::v1::router::RouterConfig>,
+    metrics: bool,
+    capture_mode: CaptureMode,
+    deploy_role: String,
+) -> Router {
     if let Some(limit) = concurrency_limit {
         router = router.layer(ConcurrencyLimitLayer::new(limit));
     }
@@ -425,28 +760,11 @@ pub fn router<TZ: TimeSource + Send + Sync + 'static, R: Client + Send + Sync + 
     // scoped to v0/status routes; v1 ships its own policy.
     router = router.layer(cors);
 
-    // The v1 analytics endpoint is only routable when a v1 sink is
-    // configured. Without a sink the handler can't publish, so we keep
-    // the path unregistered (404) rather than advertising an endpoint
-    // that can only ever return 503. This also isolates the route to
-    // deployments that opt in via CAPTURE_V1_SINKS.
-    //
     // Merged after every legacy layer above: the v1 router owns its full
     // middleware stack (CORS, limits) and applies the same per-route
-    // concurrency cap to its own routes.
-    //
-    // Matched exhaustively, like the legacy route gating above: a new capture
-    // mode must declare whether it serves the v1 analytics endpoint instead of
-    // silently defaulting to "no v1 routes" and 404ing its traffic.
-    let serves_v1_analytics = match capture_mode {
-        CaptureMode::Events | CaptureMode::Ai | CaptureMode::Import => true,
-        CaptureMode::Recordings => false,
-    };
-    if serves_v1_analytics && state.v1_sink_router.is_some() {
-        router = router.merge(crate::v1::router::router(crate::v1::router::RouterConfig {
-            concurrency_limit,
-            max_compressed_body_bytes: state.capture_v1_max_compressed_body_bytes,
-        }));
+    // concurrency cap to its own routes. `None` on replay deployments.
+    if let Some(config) = v1_config {
+        router = router.merge(crate::v1::router::router(config));
     }
 
     let router = router

@@ -1,22 +1,22 @@
 use axum::body::Body;
 use axum::extract::{MatchedPath, Query, State};
 use axum::http::{HeaderMap, Method};
-use axum::{debug_handler, Json};
+use axum::Json;
 use axum_client_ip::InsecureClientIp;
 use tracing::{instrument, Span};
 
 use crate::{
     api::{CaptureError, CaptureResponse, CaptureResponseCode},
     events::{analytics::process_events, recordings::process_replay_events},
+    outputs::{PublishesAnalyticsFamily, PublishesSessionReplay},
     payload::{handle_event_payload, handle_recording_payload, EventQuery},
     prometheus::{report_dropped_events, report_internal_error_metrics},
     router,
 };
 
 #[instrument(skip(state, body, meta), fields(params_compression))]
-#[debug_handler]
-pub async fn event(
-    state: State<router::State>,
+pub async fn event<T: PublishesAnalyticsFamily>(
+    state: State<router::State<T>>,
     ip: InsecureClientIp,
     meta: Query<EventQuery>,
     headers: HeaderMap,
@@ -61,7 +61,7 @@ pub async fn event(
         Ok((context, events)) => {
             let event_count = events.len() as u64;
             if let Err(err) = process_events(
-                state.sink.clone(),
+                state.outputs.clone(),
                 state.token_dropper.clone(),
                 state.event_restriction_service.clone(),
                 state.historical_cfg,
@@ -105,9 +105,8 @@ pub async fn event(
         historical_migration
     )
 )]
-#[debug_handler]
-pub async fn recording(
-    state: State<router::State>,
+pub async fn recording<T: PublishesSessionReplay>(
+    state: State<router::State<T>>,
     ip: InsecureClientIp,
     meta: Query<EventQuery>,
     headers: HeaderMap,
@@ -129,7 +128,7 @@ pub async fn recording(
         Ok((context, events)) => {
             let count = events.len() as u64;
             if let Err(err) = process_replay_events(
-                state.sink.clone(),
+                state.outputs.clone(),
                 state.event_restriction_service.clone(),
                 state.replay_overflow_limiter.clone(),
                 events,

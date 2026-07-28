@@ -2,17 +2,17 @@
 use std::fs::read;
 use std::io::Write;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use capture::{
-    api::{CaptureError, CaptureResponse, CaptureResponseCode},
+    api::{CaptureResponse, CaptureResponseCode},
     config::{AiRouting, CaptureMode},
+    outputs::testing::MockOutputs,
+    outputs::{AddressedPayload, AnalyticsFamilyOutputs, SessionReplayOutputs},
+    pipeline::{Address, AnalyticsLane, BasicLane, SessionReplayLane},
     quota_limiters::CaptureQuotaLimiter,
-    router::router,
-    sinks::Event,
     time::TimeSource,
-    v0_request::{DataType, ProcessedEvent},
 };
 use chrono::{DateTime, Utc};
 
@@ -20,7 +20,6 @@ use chrono::{DateTime, Utc};
 mod test_utils;
 pub use test_utils::DEFAULT_CONFIG;
 
-use async_trait::async_trait;
 use axum::http::StatusCode;
 use axum::Router;
 use axum_test_helper::{TestClient, TestResponse};
@@ -334,7 +333,7 @@ pub async fn expect_response_fail(title: &str, res: TestResponse) {
 }
 
 // utility to validate tests/fixtures/single_event_payload.json
-pub fn validate_single_event_payload(title: &str, got_events: Vec<ProcessedEvent>) {
+pub fn validate_single_event_payload(title: &str, got_events: Vec<AddressedPayload>) {
     let expected_event_count = 1;
     let expected_timestamp = OffsetDateTime::parse(DEFAULT_TEST_TIME, &Rfc3339).unwrap();
 
@@ -350,17 +349,16 @@ pub fn validate_single_event_payload(title: &str, got_events: Vec<ProcessedEvent
     // should only be one event in this batch
     let got = got_events[0].to_owned();
 
-    // introspect on extracted event parsing metadata
-    let meta = &got.metadata;
+    // introspect on the routing outcome
     assert_eq!(
-        DataType::AnalyticsMain,
-        meta.data_type,
-        "mismatched Kafka topic assignment in case: {title}",
+        Address::Analytics(AnalyticsLane::Main),
+        got.address,
+        "mismatched address in case: {title}",
     );
-    assert_eq!(None, meta.session_id, "wrong session_id in case: {title}",);
 
     // introspect on extracted event attributes
-    let event = &got.event;
+    let event = captured_event(&got, title);
+    let event = &event;
     assert_eq!(
         "phc_VXRzc3poSG9GZm1JenRianJ6TTJFZGh4OWY2QXzx9f3", &event.token,
         "mismatched token in case: {title}",
@@ -452,7 +450,7 @@ pub fn validate_single_event_payload(title: &str, got_events: Vec<ProcessedEvent
 }
 
 // utility to validate tests/fixtures/single_engage_event_payload.json
-pub fn validate_single_engage_event_payload(title: &str, got_events: Vec<ProcessedEvent>) {
+pub fn validate_single_engage_event_payload(title: &str, got_events: Vec<AddressedPayload>) {
     let expected_event_count = 1;
     let expected_timestamp = OffsetDateTime::parse(DEFAULT_TEST_TIME, &Rfc3339).unwrap();
 
@@ -466,17 +464,16 @@ pub fn validate_single_engage_event_payload(title: &str, got_events: Vec<Process
     // should only be one event in this batch
     let got = got_events[0].to_owned();
 
-    // introspect on extracted event parsing metadata
-    let meta = &got.metadata;
+    // introspect on the routing outcome
     assert_eq!(
-        DataType::AnalyticsMain,
-        meta.data_type,
-        "mismatched Kafka topic assignment in case: {title}",
+        Address::Analytics(AnalyticsLane::Main),
+        got.address,
+        "mismatched address in case: {title}",
     );
-    assert_eq!(None, meta.session_id, "wrong session_id in case: {title}",);
 
     // introspect on extracted event attributes
-    let event = &got.event;
+    let event = captured_event(&got, title);
+    let event = &event;
     assert_eq!(
         "phc_VXRzc3poSG9GZm1JenRiZnJ6TTJFZGh4OWY2QXzx9f3", &event.token,
         "mismatched token in case: {title}",
@@ -556,7 +553,7 @@ pub fn validate_single_engage_event_payload(title: &str, got_events: Vec<Process
 }
 
 // utility to validate tests/fixtures/single_replay_event_payload.json
-pub fn validate_single_replay_event_payload(title: &str, got_events: Vec<ProcessedEvent>) {
+pub fn validate_single_replay_event_payload(title: &str, got_events: Vec<AddressedPayload>) {
     let expected_event_count = 1;
     let expected_timestamp = OffsetDateTime::parse(DEFAULT_TEST_TIME, &Rfc3339).unwrap();
 
@@ -570,21 +567,21 @@ pub fn validate_single_replay_event_payload(title: &str, got_events: Vec<Process
     // should only be one event in this batch
     let got = got_events[0].to_owned();
 
-    // introspect on extracted event parsing metadata
-    let meta = &got.metadata;
+    // introspect on the routing outcome
     assert_eq!(
-        DataType::SnapshotMain,
-        meta.data_type,
-        "mismatched Kafka topic assignment in case: {title}",
+        Address::SessionReplay(SessionReplayLane::Main),
+        got.address,
+        "mismatched address in case: {title}",
     );
     assert_eq!(
         Some("01983d9b-8639-78fa-ac26-b9e7bf716521".to_string()),
-        meta.session_id,
-        "wrong session_id in case: {title}",
+        got.key,
+        "wrong session partition key in case: {title}",
     );
 
     // introspect on extracted event attributes
-    let event = &got.event;
+    let event = captured_event(&got, title);
+    let event = &event;
     assert_eq!(
         "phc_VXRzc3poSG9GZm1JenRianJ6TTJFZGh4OWY2QXzx9f3", &event.token,
         "mismatched token in case: {title}",
@@ -683,7 +680,7 @@ pub fn validate_single_replay_event_payload(title: &str, got_events: Vec<Process
 }
 
 // utility to validate tests/fixtures/batch_events_payload.json
-pub fn validate_batch_events_payload(title: &str, got_events: Vec<ProcessedEvent>) {
+pub fn validate_batch_events_payload(title: &str, got_events: Vec<AddressedPayload>) {
     let expected_event_count = 2;
     let expected_timestamp = OffsetDateTime::parse(DEFAULT_TEST_TIME, &Rfc3339).unwrap();
 
@@ -697,17 +694,16 @@ pub fn validate_batch_events_payload(title: &str, got_events: Vec<ProcessedEvent
     // first event should be a $pageview
     let pageview = got_events[0].to_owned();
 
-    // introspect on extracted event parsing metadata
-    let meta = &pageview.metadata;
+    // introspect on the routing outcome
     assert_eq!(
-        DataType::AnalyticsMain,
-        meta.data_type,
-        "mismatched Kafka topic assignment in case: {title}",
+        Address::Analytics(AnalyticsLane::Main),
+        pageview.address,
+        "mismatched address in case: {title}",
     );
-    assert_eq!(None, meta.session_id, "wrong session_id in case: {title}",);
 
     // introspect on extracted event attributes
-    let event = &pageview.event;
+    let event = captured_event(&pageview, title);
+    let event = &event;
     assert_eq!(
         "phc_VXRzc3poSG9GZm1JenRianJ6TTJFZGh4OWY2QXzx9f3", &event.token,
         "mismatched token on $pageview in case: {title}",
@@ -814,20 +810,16 @@ pub fn validate_batch_events_payload(title: &str, got_events: Vec<ProcessedEvent
     // second event should be a $pageleave
     let pageleave = got_events[1].to_owned();
 
-    // introspect on extracted event parsing metadata
-    let meta = &pageleave.metadata;
+    // introspect on the routing outcome
     assert_eq!(
-        DataType::AnalyticsMain,
-        meta.data_type,
-        "mismatched Kafka topic assignment in case: {title}",
-    );
-    assert_eq!(
-        None, meta.session_id,
-        "mismatched session_id in case: {title}",
+        Address::Analytics(AnalyticsLane::Main),
+        pageleave.address,
+        "mismatched address in case: {title}",
     );
 
     // introspect on extracted event attributes
-    let event = &pageleave.event;
+    let event = captured_event(&pageleave, title);
+    let event = &event;
     assert_eq!(
         "phc_VXRzc3poSG9GZm1JenRianJ6TTJFZGh4OWY2QXzx9f3", &event.token,
         "mismatched token on $pageleave in case: {title}",
@@ -926,7 +918,7 @@ pub fn validate_batch_events_payload(title: &str, got_events: Vec<ProcessedEvent
 // produce a third event — a `$$heatmap` redirect — alongside the original two.
 // The original $pageleave gets `skip_heatmap_processing: true` so the events
 // pipeline does not also extract heatmap data downstream.
-pub fn validate_batch_events_with_heatmap_payload(title: &str, got_events: Vec<ProcessedEvent>) {
+pub fn validate_batch_events_with_heatmap_payload(title: &str, got_events: Vec<AddressedPayload>) {
     assert_eq!(
         3,
         got_events.len(),
@@ -935,25 +927,28 @@ pub fn validate_batch_events_with_heatmap_payload(title: &str, got_events: Vec<P
     );
 
     let pageview = &got_events[0];
+    let pageview_event = captured_event(pageview, title);
     assert_eq!(
-        pageview.event.event, "$pageview",
+        pageview_event.event, "$pageview",
         "first event should be $pageview in case: {title}",
     );
-    assert!(
-        !pageview.metadata.skip_heatmap_processing,
+    assert_eq!(
+        pageview.headers.skip_heatmap_processing, None,
         "$pageview carries no heatmap data, must not be flagged in case: {title}",
     );
 
     let pageleave = &got_events[1];
+    let pageleave_event = captured_event(pageleave, title);
     assert_eq!(
-        pageleave.event.event, "$pageleave",
+        pageleave_event.event, "$pageleave",
         "second event should be $pageleave in case: {title}",
     );
-    assert!(
-        pageleave.metadata.skip_heatmap_processing,
+    assert_eq!(
+        pageleave.headers.skip_heatmap_processing,
+        Some(true),
         "$pageleave carries scroll-depth heatmap data, must be flagged in case: {title}",
     );
-    let pageleave_data: Value = from_str(&pageleave.event.data)
+    let pageleave_data: Value = from_str(&pageleave_event.data)
         .unwrap_or_else(|_| panic!("failed to hydrate $pageleave event.data in case: {title}"));
     let pageleave_props = pageleave_data["properties"]
         .as_object()
@@ -968,29 +963,30 @@ pub fn validate_batch_events_with_heatmap_payload(title: &str, got_events: Vec<P
     );
 
     let redirect = &got_events[2];
+    let redirect_event = captured_event(redirect, title);
     assert_eq!(
-        redirect.metadata.data_type,
-        DataType::HeatmapMain,
-        "redirect must be routed to the heatmaps topic in case: {title}",
+        redirect.address,
+        Address::Heatmaps(BasicLane::Main),
+        "redirect must be routed to the heatmaps pipeline in case: {title}",
     );
     assert_eq!(
-        redirect.event.event, "$$heatmap",
+        redirect_event.event, "$$heatmap",
         "redirect event name must be $$heatmap in case: {title}",
     );
-    assert!(
-        !redirect.metadata.skip_heatmap_processing,
+    assert_eq!(
+        redirect.headers.skip_heatmap_processing, None,
         "redirect must NOT be flagged — the heatmaps pipeline is its consumer in case: {title}",
     );
     assert_ne!(
-        redirect.event.uuid, pageleave.event.uuid,
+        redirect_event.uuid, pageleave_event.uuid,
         "redirect must have a fresh uuid to avoid deduplicating against the original (case: {title})",
     );
     assert_eq!(
-        redirect.event.distinct_id, pageleave.event.distinct_id,
+        redirect_event.distinct_id, pageleave_event.distinct_id,
         "redirect must inherit distinct_id from its source event in case: {title}",
     );
 
-    let redirect_data: Value = from_str(&redirect.event.data)
+    let redirect_data: Value = from_str(&redirect_event.data)
         .unwrap_or_else(|_| panic!("failed to hydrate redirect event.data in case: {title}"));
     let redirect_props = redirect_data["properties"]
         .as_object()
@@ -1019,27 +1015,23 @@ impl TimeSource for FixedTime {
     }
 }
 
+/// Deserialize a captured payload back into the event it carries.
+fn captured_event(p: &AddressedPayload, title: &str) -> common_types::CapturedEvent {
+    serde_json::from_slice(&p.payload)
+        .unwrap_or_else(|_| panic!("payload must deserialize in case: {title}"))
+}
+
+/// Capturing produce surface shared by the endpoint tests: the crate's
+/// public [`MockOutputs`] runs the real prep path, so assertions see the
+/// wire outcome (address, key, headers, payload bytes).
 #[derive(Clone, Default)]
 struct MemorySink {
-    events: Arc<Mutex<Vec<ProcessedEvent>>>,
+    outputs: MockOutputs,
 }
 
 impl MemorySink {
-    pub fn events(&self) -> Vec<ProcessedEvent> {
-        self.events.lock().unwrap().clone()
-    }
-}
-
-#[async_trait]
-impl Event for MemorySink {
-    async fn send(&self, event: ProcessedEvent) -> Result<(), CaptureError> {
-        self.events.lock().unwrap().push(event);
-        Ok(())
-    }
-
-    async fn send_batch(&self, events: Vec<ProcessedEvent>) -> Result<(), CaptureError> {
-        self.events.lock().unwrap().extend_from_slice(&events);
-        Ok(())
+    pub fn events(&self) -> Vec<AddressedPayload> {
+        self.outputs.get_payloads()
     }
 }
 
@@ -1090,44 +1082,77 @@ fn build_router_for_mode_at(mode: CaptureMode, fixed_time: &str) -> (Router, Mem
     let is_mirror_deploy = false; // TODO: remove after migration to 100% capture-rs backend
     let verbose_sample_percent = 0.0_f32;
 
-    (
-        router(
-            timesource,
-            readiness,
-            liveness,
-            Arc::new(sink.clone()),
-            redis,
-            None, // global_rate_limiter_token_distinctid
-            quota_limiter,
-            TokenDropper::default(),
-            None, // event_restriction_service
-            false,
-            mode,
-            String::from("capture"),
-            None,
-            25 * 1024 * 1024,
-            enable_historical_rerouting,
-            historical_rerouting_threshold_days,
-            is_mirror_deploy,
-            verbose_sample_percent,
-            26_214_400,         // 25MB default for AI endpoint
-            None,               // ai_blob_storage
-            None,               // body_chunk_read_timeout_ms
-            256,                // body_read_chunk_size_kb
-            10 * 1024 * 1024,   // capture_v1_max_compressed_body_bytes
-            50 * 1024 * 1024,   // capture_v1_max_decompressed_body_bytes
-            None,               // overflow_limiter
-            None,               // ai_events_overflow_limiter
-            None,               // replay_overflow_limiter
-            None,               // v1_sink_router
-            8,                  // capture_v1_scatter_gather_min_batch
-            None,               // ai_gateway_signing_secret
-            AiRouting::Primary, // ai_routing
-            false,              // ai_events_overflow_enabled
-            None,               // ingestion_warning_emitter
+    let row = || Arc::new(sink.outputs.clone());
+
+    macro_rules! build_app {
+        ($router_fn:path, $outputs:expr) => {
+            $router_fn(
+                timesource,
+                readiness,
+                liveness,
+                $outputs,
+                redis,
+                None, // global_rate_limiter_token_distinctid
+                quota_limiter,
+                TokenDropper::default(),
+                None, // event_restriction_service
+                false,
+                mode,
+                String::from("capture"),
+                None,
+                25 * 1024 * 1024,
+                enable_historical_rerouting,
+                historical_rerouting_threshold_days,
+                is_mirror_deploy,
+                verbose_sample_percent,
+                26_214_400,         // 25MB default for AI endpoint
+                None,               // ai_blob_storage
+                None,               // body_chunk_read_timeout_ms
+                256,                // body_read_chunk_size_kb
+                10 * 1024 * 1024,   // capture_v1_max_compressed_body_bytes
+                50 * 1024 * 1024,   // capture_v1_max_decompressed_body_bytes
+                None,               // overflow_limiter
+                None,               // ai_events_overflow_limiter
+                None,               // replay_overflow_limiter
+                None,               // v1_sink_router
+                8,                  // capture_v1_scatter_gather_min_batch
+                None,               // ai_gateway_signing_secret
+                AiRouting::Primary, // ai_routing
+                false,              // ai_events_overflow_enabled
+                None,               // ingestion_warning_emitter
+            )
+        };
+    }
+
+    let app = match mode {
+        CaptureMode::Events | CaptureMode::Import => build_app!(
+            capture::router::router,
+            Arc::new(AnalyticsFamilyOutputs {
+                analytics: row(),
+                ai: row(),
+                heatmaps: row(),
+                warnings: row(),
+                error_tracking: row(),
+            })
         ),
-        sink,
-    )
+        CaptureMode::Ai => build_app!(
+            capture::router::ai_router,
+            Arc::new(AnalyticsFamilyOutputs {
+                analytics: row(),
+                ai: row(),
+                heatmaps: row(),
+                warnings: row(),
+                error_tracking: row(),
+            })
+        ),
+        CaptureMode::Recordings => build_app!(
+            capture::router::session_replay_router,
+            Arc::new(SessionReplayOutputs {
+                session_replay: row()
+            })
+        ),
+    };
+    (app, sink)
 }
 
 // utility to compress capture payloads for testing

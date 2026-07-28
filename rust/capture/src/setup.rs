@@ -13,20 +13,24 @@ use tracing::{info, warn};
 use crate::ai_s3::AiBlobStorage;
 use crate::config::{AiRouting, AiSinkMode, CaptureMode, Config, KafkaConfig};
 use crate::event_restrictions::{EventRestrictionService, Pipeline, RedisRestrictionsRepository};
+use crate::failover::FailoverController;
 use crate::global_rate_limiter::GlobalRateLimiter;
+use crate::outputs::kafka::KafkaOutputs;
+use crate::outputs::policies::{FailoverOutputs, SplitOutputs};
+use crate::outputs::s3::S3Outputs;
+use crate::outputs::simple::{NoopOutputs, PrintOutputs};
+use crate::outputs::topics::TopicTable;
+use crate::outputs::{AnalyticsFamilyOutputs, Outputs, PrepSpec, SessionReplayOutputs};
+use crate::pipeline::Pipeline as CapturePipeline;
 use crate::quota_limiters::{
     is_exception_event, is_llm_event, is_survey_event, CaptureQuotaLimiter,
 };
 use crate::router;
 use crate::router::BATCH_BODY_SIZE;
 use crate::s3_client::{S3Client, S3Config};
-use crate::sinks::fallback::FallbackSink;
-use crate::sinks::kafka::KafkaSink;
-use crate::sinks::noop::NoOpSink;
-use crate::sinks::print::PrintSink;
+use crate::sinks::kafka::{KafkaContext, KafkaSink};
+use crate::sinks::producer::RdKafkaProducer;
 use crate::sinks::s3::S3Sink;
-use crate::sinks::split::SplitKafkaSink;
-use crate::sinks::Event;
 use limiters::overflow::OverflowLimiter;
 use limiters::redis::{QuotaResource, RedisLimiter, ServiceName, OVERFLOW_LIMITER_CACHE_KEY};
 use limiters::token_dropper::TokenDropper;
@@ -137,8 +141,8 @@ pub fn register_components(manager: &mut lifecycle::Manager, config: &Config) ->
 pub struct CaptureComponents {
     pub app: Router,
     pub server_handle: lifecycle::Handle,
-    pub sink: Arc<dyn Event + Send + Sync>,
-    pub v1_sink_router: Option<Arc<crate::v1::sinks::Router>>,
+    pub outputs: Arc<dyn Outputs>,
+    pub v1_sink_router: Option<Arc<crate::v1::sinks::OutputsRouter>>,
     pub http1_header_read_timeout_ms: Option<u64>,
 }
 
@@ -267,11 +271,11 @@ pub async fn build_components(
     };
 
     // The capture sink is a single lifecycle component: `register_components`
-    // mints exactly one gating sink handle. When AI secondary routing is on we
-    // wrap the primary in a `SplitKafkaSink` that diverts events (all, or an
-    // allowlisted subset) to a second producer pointing at the secondary cluster
-    // (e.g. WarpStream). The KafkaSink layer is unchanged, so overflow/DLQ/redirect
-    // stamping applies on either cluster.
+    // mints exactly one gating sink handle. When AI secondary routing is on the
+    // primary output is wrapped in a split policy that diverts events (all, or
+    // an allowlisted subset) to a second producer pointing at the secondary
+    // cluster (e.g. WarpStream). Each cluster preps for itself, so
+    // overflow/DLQ/redirect stamping applies on either cluster.
     let build_secondary =
         config.capture_mode == CaptureMode::Ai && config.ai_sink_mode != AiSinkMode::Primary;
 
@@ -290,18 +294,27 @@ pub async fn build_components(
         (sink_handle, None)
     };
 
-    let primary_sink: Arc<dyn Event + Send + Sync> = Arc::from(
-        create_sink(&config, primary_handle, advisory_handle)
-            .await
-            .expect("failed to create sink"),
-    );
+    let primary_row = create_row_factory(&config, primary_handle, advisory_handle)
+        .await
+        .expect("failed to create sink");
 
-    let sink: Arc<dyn Event + Send + Sync> = if build_secondary {
-        let secondary: Arc<dyn Event + Send + Sync> = Arc::new(
-            KafkaSink::new(build_ai_secondary_kafka_config(&config), secondary_handle)
-                .await
-                .expect("failed to start AI secondary Kafka sink"),
-        );
+    let make_row: RowFactory = if build_secondary {
+        // The secondary cluster has its own topic wiring, so it preps with its
+        // own spec (checked for completeness like the primary's).
+        let secondary_kafka = build_ai_secondary_kafka_config(&config);
+        let secondary_topics = TopicTable::from(&secondary_kafka);
+        secondary_topics
+            .check_complete(config.capture_mode)
+            .expect("AI secondary Kafka topics incomplete");
+        let secondary_required = secondary_topics.required_topics(config.capture_mode);
+        let secondary = KafkaOutputs::new(secondary_kafka, secondary_topics, secondary_handle)
+            .await
+            .expect("failed to start AI secondary Kafka outputs");
+        if config.verify_topics_on_boot {
+            verify_boot_topics(&secondary, &secondary_required)
+                .expect("AI secondary boot topic verification failed");
+        }
+        let secondary: Arc<dyn Outputs> = Arc::new(secondary);
         let routing = match config.ai_sink_mode {
             // build_secondary excludes Primary, so this arm cannot be reached.
             AiSinkMode::Primary => AiRouting::Primary,
@@ -320,11 +333,19 @@ pub async fn build_components(
             ),
         };
         info!(mode = ?config.ai_sink_mode, "AI secondary sink enabled");
-        Arc::new(SplitKafkaSink::new(primary_sink, secondary, routing))
+        // Parity with the pre-table split composite: token routing applies on
+        // every row of the deployment, not only the ai row. Narrowing the
+        // split to the ai row is a deliberate config change for later.
+        Box::new(move |pipeline| {
+            Arc::new(SplitOutputs::new(
+                primary_row(pipeline),
+                secondary.clone(),
+                routing.clone(),
+            ))
+        })
     } else {
-        primary_sink
+        primary_row
     };
-    let sink_for_flush = sink.clone();
 
     // Create AI blob storage if S3 is configured
     let ai_blob_storage: Option<Arc<dyn crate::ai_s3::BlobStorage>> =
@@ -458,6 +479,7 @@ pub async fn build_components(
     let v1_sink_router = if !config.capture_v1_sinks.is_empty() {
         Some(
             create_v1_sink_router(&config, &sink_env, v1_sink_handles)
+                .await
                 .unwrap_or_else(|e| panic!("fatal: v1 sink router creation failed: {e:#}")),
         )
     } else {
@@ -467,41 +489,82 @@ pub async fn build_components(
     let ingestion_warning_emitter =
         create_ingestion_warning_emitter(&config, ingestion_warnings_handle).await;
 
-    let app = router::router(
-        crate::time::SystemTime {},
-        readiness,
-        liveness,
-        sink,
-        redis_client,
-        global_rate_limiter_token_distinctid,
-        quota_limiter,
-        token_dropper,
-        event_restriction_service,
-        config.export_prometheus,
-        config.capture_mode,
-        config.otel_service_name.clone(),
-        config.concurrency_limit,
-        event_payload_max_bytes,
-        config.enable_historical_rerouting,
-        config.historical_rerouting_threshold_days,
-        config.is_mirror_deploy,
-        config.verbose_sample_percent,
-        config.ai_max_sum_of_parts_bytes,
-        ai_blob_storage,
-        config.body_chunk_read_timeout_ms,
-        config.body_read_chunk_size_kb,
-        config.capture_v1_max_compressed_body_bytes,
-        config.capture_v1_max_decompressed_body_bytes,
-        overflow_limiter,
-        ai_events_overflow_limiter,
-        replay_overflow_limiter,
-        v1_sink_router.clone(),
-        config.capture_v1_scatter_gather_min_batch,
-        config.ai_gateway_signing_secret.clone(),
-        ai_routing,
-        ai_events_overflow_enabled,
-        ingestion_warning_emitter,
-    );
+    // The output table's type is the deployment's declaration: an Events/Ai
+    // pod holds (and must configure) exactly the analytics-family rows, a
+    // Recordings pod exactly the replay row — and each router constructor
+    // demands the matching publish capability at compile time.
+    macro_rules! build_app {
+        ($router_fn:path, $outputs:expr) => {
+            $router_fn(
+                crate::time::SystemTime {},
+                readiness,
+                liveness,
+                $outputs,
+                redis_client,
+                global_rate_limiter_token_distinctid,
+                quota_limiter,
+                token_dropper,
+                event_restriction_service,
+                config.export_prometheus,
+                config.capture_mode,
+                config.otel_service_name.clone(),
+                config.concurrency_limit,
+                event_payload_max_bytes,
+                config.enable_historical_rerouting,
+                config.historical_rerouting_threshold_days,
+                config.is_mirror_deploy,
+                config.verbose_sample_percent,
+                config.ai_max_sum_of_parts_bytes,
+                ai_blob_storage,
+                config.body_chunk_read_timeout_ms,
+                config.body_read_chunk_size_kb,
+                config.capture_v1_max_compressed_body_bytes,
+                config.capture_v1_max_decompressed_body_bytes,
+                overflow_limiter,
+                ai_events_overflow_limiter,
+                replay_overflow_limiter,
+                v1_sink_router.clone(),
+                config.capture_v1_scatter_gather_min_batch,
+                config.ai_gateway_signing_secret.clone(),
+                ai_routing,
+                ai_events_overflow_enabled,
+                ingestion_warning_emitter,
+            )
+        };
+    }
+
+    // Events, Import, and Ai deployments carry the same table (all can publish
+    // the whole analytics family) but mount disjoint ingress: the routing
+    // layer sends `/i/v0/ai*` exclusively to capture-ai, and Import mounts
+    // only the gated batch/event paths (plus /i/v0/ai/batch for backfills).
+    let analytics_family_outputs = || {
+        Arc::new(AnalyticsFamilyOutputs {
+            analytics: make_row(CapturePipeline::Analytics),
+            ai: make_row(CapturePipeline::Ai),
+            heatmaps: make_row(CapturePipeline::Heatmaps),
+            warnings: make_row(CapturePipeline::Warnings),
+            error_tracking: make_row(CapturePipeline::ErrorTracking),
+        })
+    };
+    let (app, outputs_for_flush): (Router, Arc<dyn Outputs>) = match config.capture_mode {
+        CaptureMode::Events | CaptureMode::Import => {
+            let outputs = analytics_family_outputs();
+            (build_app!(router::router, outputs.clone()), outputs)
+        }
+        CaptureMode::Ai => {
+            let outputs = analytics_family_outputs();
+            (build_app!(router::ai_router, outputs.clone()), outputs)
+        }
+        CaptureMode::Recordings => {
+            let outputs = Arc::new(SessionReplayOutputs {
+                session_replay: make_row(CapturePipeline::SessionReplay),
+            });
+            (
+                build_app!(router::session_replay_router, outputs.clone()),
+                outputs,
+            )
+        }
+    };
 
     info!(
         "config: is_mirror_deploy == {:?} ; log_level == {:?}",
@@ -511,7 +574,7 @@ pub async fn build_components(
     CaptureComponents {
         app,
         server_handle: server,
-        sink: sink_for_flush,
+        outputs: outputs_for_flush,
         v1_sink_router,
         http1_header_read_timeout_ms: config.http1_header_read_timeout_ms,
     }
@@ -572,11 +635,11 @@ fn require_percentage(value: Option<u8>) -> u8 {
 /// so they are injected into every sink config here; the overwrite is
 /// unconditional so a stray per-sink `TOPIC_AI`/`TOPIC_AI_OVERFLOW` env var
 /// cannot diverge from the shared policy.
-fn create_v1_sink_router(
+async fn create_v1_sink_router(
     config: &Config,
     sink_env: &HashMap<String, String>,
     handles: HashMap<crate::v1::sinks::SinkName, lifecycle::Handle>,
-) -> anyhow::Result<Arc<crate::v1::sinks::Router>> {
+) -> anyhow::Result<Arc<crate::v1::sinks::OutputsRouter>> {
     let mut sinks_cfg = crate::v1::sinks::load_sinks_from(&config.capture_v1_sinks, sink_env)
         .context("failed to parse CAPTURE_V1_SINKS")?;
     sinks_cfg
@@ -591,8 +654,11 @@ fn create_v1_sink_router(
             .clone();
     }
 
-    let mut sink_map: HashMap<crate::v1::sinks::SinkName, Box<dyn crate::v1::sinks::sink::Sink>> =
-        HashMap::new();
+    // Every named sink becomes a shared produce surface: its per-sink env
+    // config maps onto the shared KafkaConfig (one transport path) and its
+    // topic wiring onto a TopicTable. Fallback/split/dynamic policies
+    // compose here exactly as on the v0 rows.
+    let mut surfaces: HashMap<crate::v1::sinks::SinkName, Arc<dyn Outputs>> = HashMap::new();
 
     for (name, cfg) in sinks_cfg.configs {
         let handle = handles
@@ -600,49 +666,82 @@ fn create_v1_sink_router(
             .cloned()
             .with_context(|| format!("missing lifecycle handle for v1 sink '{name}'"))?;
 
-        let producer = crate::v1::sinks::kafka::producer::KafkaProducer::new(
-            name,
-            &cfg.kafka,
-            handle.clone(),
-            config.capture_mode.as_tag(),
-        )
-        .with_context(|| format!("failed to create v1 kafka producer for sink '{name}'"))?;
-
-        let kafka_sink = crate::v1::sinks::kafka::sink::KafkaSink::new(
-            name,
-            Arc::new(producer),
-            cfg,
-            config.capture_mode,
-            handle,
-        );
-        sink_map.insert(name, Box::new(kafka_sink));
+        let kafka_config = cfg
+            .kafka
+            .to_kafka_config()
+            .with_context(|| format!("mapping config for v1 sink '{name}'"))?;
+        let topics = TopicTable::from(&cfg.kafka);
+        let surface = KafkaOutputs::new(kafka_config, topics, Some(handle))
+            .await
+            .with_context(|| format!("failed to create Kafka outputs for v1 sink '{name}'"))?;
+        surfaces.insert(name, Arc::new(surface));
     }
 
-    let router = crate::v1::sinks::Router::new(sinks_cfg.default, sink_map);
+    let router = crate::v1::sinks::OutputsRouter::new(sinks_cfg.default, surfaces);
     info!(
         sinks = config.capture_v1_sinks.as_str(),
-        "V1 sink router initialized"
+        "V1 outputs router initialized"
     );
     Ok(Arc::new(router))
 }
 
-async fn create_sink(
+/// Build the factory that mints one row — one produce surface — of the
+/// deployment's table. Every row shares the same backends (one Kafka
+/// connection per broker set, one S3 client) and — for failover — the same
+/// breaker controller and advisory handle, so per-row policy trees behave as
+/// one deployment-wide policy, exactly as the single pre-table output did.
+async fn create_row_factory(
     config: &Config,
     sink_handle: Option<lifecycle::Handle>,
     advisory_handle: Option<lifecycle::Handle>,
-) -> anyhow::Result<Box<dyn Event + Send + Sync>> {
+) -> anyhow::Result<RowFactory> {
+    // Per-pipeline output overrides retarget individual rows at other
+    // clusters/topics. They compose only with the plain per-row Kafka path:
+    // the S3-fallback and AI-secondary policy trees assume every row shares
+    // one primary cluster, so combining them is refused at boot rather than
+    // silently misrouting one side of the tree.
+    if config.output_overrides.any_set() {
+        anyhow::ensure!(
+            !config.s3_fallback_enabled,
+            "CAPTURE_OUTPUT_* overrides cannot be combined with S3 fallback"
+        );
+        anyhow::ensure!(
+            !(config.capture_mode == CaptureMode::Ai && config.ai_sink_mode != AiSinkMode::Primary),
+            "CAPTURE_OUTPUT_* overrides cannot be combined with AI secondary routing"
+        );
+    }
+
+    // Payload assembly is outputs-layer configuration: the topic table (with
+    // its mode-scoped boot completeness check) and serializers live on the
+    // prep spec, shared by every target of the deployment. Print/noop
+    // deployments skip the completeness check (they produce to no broker).
+    let kafka_topics = || -> anyhow::Result<TopicTable> {
+        let topics = TopicTable::from(&config.kafka);
+        topics.check_complete(config.capture_mode)?;
+        Ok(topics)
+    };
+
     if config.print_sink {
-        Ok(Box::new(PrintSink {}))
+        let outputs: Arc<dyn Outputs> = Arc::new(PrintOutputs::new(PrepSpec::from(&config.kafka)));
+        Ok(Box::new(move |_pipeline| outputs.clone()))
     } else if config.noop_sink {
-        info!("NoOpSink enabled, events will be silently dropped");
-        Ok(Box::new(NoOpSink::new()))
+        info!("noop outputs enabled, events will be silently dropped");
+        let outputs: Arc<dyn Outputs> = Arc::new(NoopOutputs::new(PrepSpec::from(&config.kafka)));
+        Ok(Box::new(move |_pipeline| outputs.clone()))
     } else if config.s3_fallback_enabled {
         let s3_handle = sink_handle.expect("sink lifecycle handle required for S3 fallback");
         let kafka_handle = advisory_handle.expect("kafka advisory handle required for fallback");
 
-        let kafka_sink = KafkaSink::new(config.kafka.clone(), Some(kafka_handle.clone()))
+        let prep = PrepSpec::from(&config.kafka);
+        let topics = kafka_topics()?;
+        let required = topics.required_topics(config.capture_mode);
+        let kafka = KafkaOutputs::new(config.kafka.clone(), topics, Some(kafka_handle.clone()))
             .await
-            .expect("failed to start Kafka sink");
+            .context("failed to start Kafka outputs")?;
+        if config.verify_topics_on_boot {
+            verify_boot_topics(&kafka, &required).context("primary Kafka cluster")?;
+        }
+        let kafka: Arc<dyn Outputs> = Arc::new(kafka);
 
         let s3_sink = S3Sink::new(
             config
@@ -655,21 +754,126 @@ async fn create_sink(
         )
         .await
         .expect("failed to create S3 sink");
+        // The S3 surface shares the primary's prep spec: payload bytes are
+        // target-agnostic, and S3 realizes the address trivially.
+        let s3: Arc<dyn Outputs> = Arc::new(S3Outputs::new(prep, s3_sink));
 
-        Ok(Box::new(FallbackSink::new_with_advisory(
-            kafka_sink,
-            s3_sink,
-            kafka_handle,
-        )))
+        // One breaker controller is shared across every row so the
+        // deployment trips and recovers as a unit.
+        let controller = if config.failover_enabled {
+            // Dark launch: the same primary/secondary pair, with the circuit
+            // breaker driving autonomous switchover and recovery probing.
+            info!("Breaker-driven failover enabled (dark launch)");
+            Some(Arc::new(FailoverController::new()))
+        } else {
+            None
+        };
+        Ok(Box::new(move |_pipeline| match &controller {
+            Some(controller) => Arc::new(FailoverOutputs::with_breaker(
+                kafka.clone(),
+                s3.clone(),
+                kafka_handle.clone(),
+                controller.clone(),
+            )),
+            None => Arc::new(FailoverOutputs::new(
+                kafka.clone(),
+                s3.clone(),
+                kafka_handle.clone(),
+            )),
+        }))
     } else {
-        // `sink_handle` is `None` for a primary that must not gate the pod (a
-        // full `Secondary` cutover hands the gating handle to the secondary).
-        let kafka_sink = KafkaSink::new(config.kafka.clone(), sink_handle)
-            .await
-            .expect("failed to start Kafka sink");
+        // One sink per pipeline row, each with its own topic table
+        // (base config overlaid with that pipeline's CAPTURE_OUTPUT_*
+        // overrides). Producers are shared per distinct broker set, so
+        // without overrides this still opens exactly one connection.
+        //
+        // The deployment's ingress pipeline connects first so the gating
+        // liveness handle lands on the cluster carrying the pod's primary
+        // traffic; producers for other clusters are non-gating, like the
+        // non-critical side of a split output. `sink_handle` is `None` for a
+        // primary that must not gate the pod (a full `Secondary` cutover
+        // hands the gating handle to the secondary).
+        let prep = PrepSpec::from(&config.kafka);
+        let overrides = &config.output_overrides;
 
-        Ok(Box::new(kafka_sink))
+        let (ingress, row_pipelines): (CapturePipeline, &[CapturePipeline]) =
+            match config.capture_mode {
+                CaptureMode::Events | CaptureMode::Import => {
+                    (CapturePipeline::Analytics, ANALYTICS_FAMILY_ROWS)
+                }
+                CaptureMode::Ai => (CapturePipeline::Ai, ANALYTICS_FAMILY_ROWS),
+                CaptureMode::Recordings => (CapturePipeline::SessionReplay, SESSION_REPLAY_ROWS),
+            };
+        let mut ordered = row_pipelines.to_vec();
+        ordered.sort_by_key(|p| *p != ingress);
+
+        let mut sink_handle = sink_handle;
+        let mut producers: HashMap<String, Arc<RdKafkaProducer<KafkaContext>>> = HashMap::new();
+        let mut rows: HashMap<CapturePipeline, Arc<dyn Outputs>> = HashMap::new();
+        for pipeline in ordered {
+            // Completeness-check before connecting anything: a misconfigured
+            // topic must fail fast, not after a broker connection attempt.
+            let topics = TopicTable::from(&config.kafka).with_overrides(pipeline, overrides);
+            topics.check_complete(config.capture_mode)?;
+            let required = topics.topics_for_pipeline(pipeline);
+
+            let hosts = overrides
+                .brokers_for(pipeline)
+                .unwrap_or(&config.kafka.kafka_hosts)
+                .to_string();
+            let producer = match producers.get(&hosts) {
+                Some(producer) => producer.clone(),
+                None => {
+                    let mut kafka_config = config.kafka.clone();
+                    kafka_config.kafka_hosts = hosts.clone();
+                    let producer = KafkaSink::connect(&kafka_config, sink_handle.take())
+                        .await
+                        .context("failed to start Kafka sink")?;
+                    producers.insert(hosts, producer.clone());
+                    producer
+                }
+            };
+            let outputs = KafkaOutputs::from_parts(prep, topics, KafkaSink::from_parts(producer));
+            if config.verify_topics_on_boot {
+                verify_boot_topics(&outputs, &required)
+                    .with_context(|| format!("{pipeline:?} output"))?;
+            }
+            rows.insert(pipeline, Arc::new(outputs));
+        }
+
+        Ok(Box::new(move |pipeline| {
+            rows.get(&pipeline)
+                .unwrap_or_else(|| panic!("no output row wired for pipeline {pipeline:?}"))
+                .clone()
+        }))
     }
+}
+
+/// One row of a deployment's table — one produce surface — minted for a
+/// specific pipeline.
+type RowFactory = Box<dyn Fn(CapturePipeline) -> Arc<dyn Outputs> + Send + Sync>;
+
+/// The pipeline rows an `Events`/`Ai` deployment's table holds — mirrors the
+/// fields of [`AnalyticsFamilyOutputs`].
+const ANALYTICS_FAMILY_ROWS: &[CapturePipeline] = &[
+    CapturePipeline::Analytics,
+    CapturePipeline::Ai,
+    CapturePipeline::Heatmaps,
+    CapturePipeline::Warnings,
+    CapturePipeline::ErrorTracking,
+];
+
+/// The pipeline rows a `Recordings` deployment's table holds — mirrors
+/// [`SessionReplayOutputs`].
+const SESSION_REPLAY_ROWS: &[CapturePipeline] = &[CapturePipeline::SessionReplay];
+
+/// Probe the outputs' cluster for every listed topic, failing boot on the
+/// first one missing.
+fn verify_boot_topics(outputs: &KafkaOutputs, topics: &[String]) -> anyhow::Result<()> {
+    let refs: Vec<&str> = topics.iter().map(String::as_str).collect();
+    outputs.verify_topics(&refs)?;
+    info!(topics = ?topics, "boot topic verification passed");
+    Ok(())
 }
 
 // Fixed fire-and-forget tuning for the warnings producer. These are
@@ -886,8 +1090,8 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
 
-    #[test]
-    fn create_v1_sink_router_fails_on_invalid_config() {
+    #[tokio::test]
+    async fn create_v1_sink_router_fails_on_invalid_config() {
         let cfg_env: HashMap<String, String> = [
             ("REDIS_URL", "redis://localhost:6379/"),
             ("CAPTURE_MODE", "events"),
@@ -918,6 +1122,7 @@ mod tests {
                 .collect();
 
         let err = create_v1_sink_router(&config, &HashMap::new(), handles)
+            .await
             .err()
             .expect("should fail with invalid config");
         let msg = format!("{err:#}");
@@ -1006,5 +1211,83 @@ mod tests {
         assert!(!set.contains(""));
 
         assert!(super::parse_token_allowlist("  ,  , ").is_empty());
+    }
+
+    /// A blank output topic makes the row factory refuse to boot — the
+    /// misconfig fails fast at startup (via the mode-scoped `TopicTable`
+    /// completeness check, run before any broker connection) rather than at
+    /// first produce. Each
+    /// deployment refuses on a blank topic it actually produces to. `dlq` covers
+    /// every mode; the remaining cases exercise one of each mode's own topics
+    /// (heatmaps for the analytics family, replay-overflow for recordings).
+    #[rstest::rstest]
+    #[case(CaptureMode::Events, "dlq", |k: &mut KafkaConfig| k.kafka_dlq_topic.clear())]
+    #[case(CaptureMode::Recordings, "dlq", |k: &mut KafkaConfig| k.kafka_dlq_topic.clear())]
+    #[case(CaptureMode::Ai, "dlq", |k: &mut KafkaConfig| k.kafka_dlq_topic.clear())]
+    #[case(CaptureMode::Events, "heatmaps", |k: &mut KafkaConfig| k.kafka_heatmaps_topic.clear())]
+    #[case(CaptureMode::Ai, "overflow", |k: &mut KafkaConfig| k.kafka_overflow_topic.clear())]
+    #[case(CaptureMode::Recordings, "session_replay_overflow", |k: &mut KafkaConfig| k.kafka_replay_overflow_topic.clear())]
+    #[tokio::test]
+    async fn create_output_refuses_boot_on_missing_output_topic(
+        #[case] mode: CaptureMode,
+        #[case] output_name: &str,
+        #[case] blank: fn(&mut KafkaConfig),
+    ) {
+        let cfg_env: HashMap<String, String> = [
+            ("REDIS_URL", "redis://localhost:6379/"),
+            ("CAPTURE_MODE", mode.as_tag()),
+            ("KAFKA_HOSTS", "localhost:9092"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let mut config: Config =
+            envconfig::Envconfig::init_from_hashmap(&cfg_env).expect("test config");
+        blank(&mut config.kafka);
+
+        let err = create_row_factory(&config, None, None)
+            .await
+            .err()
+            .expect("boot must be refused when an output topic is empty");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains(output_name),
+            "error should name the missing output '{output_name}': {msg}"
+        );
+    }
+
+    /// CAPTURE_OUTPUT_* overrides compose only with the plain per-row Kafka
+    /// path — combined with a policy tree that assumes one shared cluster
+    /// (S3 fallback, AI secondary routing) they are refused at boot.
+    #[rstest::rstest]
+    #[case(&[("S3_FALLBACK_ENABLED", "true"), ("S3_FALLBACK_BUCKET", "b")], "S3 fallback")]
+    #[case(&[("CAPTURE_MODE", "ai"), ("AI_SINK_MODE", "secondary")], "AI secondary")]
+    #[tokio::test]
+    async fn create_row_factory_refuses_output_overrides_with_composite_policies(
+        #[case] extra_env: &[(&str, &str)],
+        #[case] refused_with: &str,
+    ) {
+        let cfg_env: HashMap<String, String> = [
+            ("REDIS_URL", "redis://localhost:6379/"),
+            ("CAPTURE_MODE", "events"),
+            ("KAFKA_HOSTS", "localhost:9092"),
+            ("CAPTURE_OUTPUT_ANALYTICS_TOPIC_MAIN", "elsewhere"),
+        ]
+        .into_iter()
+        .chain(extra_env.iter().copied())
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let config: Config =
+            envconfig::Envconfig::init_from_hashmap(&cfg_env).expect("test config");
+
+        let err = create_row_factory(&config, None, None)
+            .await
+            .err()
+            .expect("boot must be refused when overrides meet a composite policy");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains(refused_with),
+            "error should name the conflicting policy '{refused_with}': {msg}"
+        );
     }
 }

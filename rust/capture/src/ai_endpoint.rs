@@ -29,6 +29,7 @@ use crate::event_restrictions::{
 };
 use crate::events::overflow_stamping::stamp_overflow_reason;
 use crate::extractors::extract_body_with_timeout;
+use crate::outputs::PublishesAi;
 use crate::payload::decompression::decompress_gzip_to_bytes;
 use crate::prometheus::{report_dropped_events, report_internal_error_metrics};
 use crate::router::State as AppState;
@@ -122,8 +123,8 @@ struct ParsedMultipartData {
     blob_parts: Vec<BlobPart>,
 }
 
-pub async fn ai_handler(
-    State(state): State<AppState>,
+pub async fn ai_handler<T: PublishesAi>(
+    State(state): State<AppState<T>>,
     ip: Option<InsecureClientIp>,
     path: MatchedPath,
     headers: HeaderMap,
@@ -134,8 +135,8 @@ pub async fn ai_handler(
         .inspect_err(|err| report_internal_error_metrics(err.to_metric_tag(), "ai"))
 }
 
-async fn ai_handler_inner(
-    state: AppState,
+async fn ai_handler_inner<T: PublishesAi>(
+    state: AppState<T>,
     ip: Option<InsecureClientIp>,
     path: MatchedPath,
     headers: HeaderMap,
@@ -446,11 +447,16 @@ async fn ai_handler_inner(
         state.ai_events_overflow_limiter.as_ref(),
     );
 
-    // Step 9: Send event to Kafka
-    state.sink.send(processed_event).await.map_err(|e| {
-        warn!("Failed to send AI event to Kafka: {:?}", e);
-        e
-    })?;
+    // Step 9: Publish through the outputs layer
+    metrics::histogram!("capture_event_batch_size").record(1.0);
+    state
+        .outputs
+        .publish_folded(vec![processed_event])
+        .await
+        .map_err(|e| {
+            warn!("Failed to send AI event to Kafka: {:?}", e);
+            e
+        })?;
 
     // Log request details for debugging
     debug!("AI endpoint request validated and sent to Kafka successfully");
@@ -553,11 +559,11 @@ fn is_valid_blob_content_type(content_type: &str) -> bool {
 }
 
 /// Build a Kafka event from parsed multipart data
-fn build_kafka_event(
+fn build_kafka_event<T: PublishesAi>(
     parsed: ParsedMultipartData,
     token: &str,
     client_ip: &str,
-    state: &AppState,
+    state: &AppState<T>,
     restrictions: &AppliedRestrictions,
 ) -> Result<(Vec<PartInfo>, ProcessedEvent), CaptureError> {
     // Get current time

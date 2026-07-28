@@ -2,10 +2,9 @@
 mod integration_utils;
 use integration_utils::{test_lifecycle_handlers, DEFAULT_CONFIG};
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
-use async_trait::async_trait;
 use axum::http::StatusCode;
 use axum::Router;
 use axum_test_helper::TestClient;
@@ -14,38 +13,42 @@ use limiters::redis::{QuotaResource, QUOTA_LIMITER_CACHE_KEY};
 use limiters::token_dropper::TokenDropper;
 use serde_json::Value;
 
-use capture::api::CaptureError;
 use capture::config::{AiRouting, CaptureMode};
+use capture::outputs::testing::MockOutputs;
+use capture::outputs::AddressedPayload;
 use capture::quota_limiters::{
     is_exception_event, is_llm_event, is_survey_event, CaptureQuotaLimiter, EventInfo,
 };
 use capture::router::router;
-use capture::sinks::Event;
 use capture::time::TimeSource;
-use capture::v0_request::ProcessedEvent;
 use chrono::{DateTime, Utc};
 
+/// Capturing produce surface: the crate's public [`MockOutputs`] runs the
+/// real prep path, so assertions see the wire outcome.
 #[derive(Default, Clone)]
 struct MemorySink {
-    events: Arc<Mutex<Vec<ProcessedEvent>>>,
+    outputs: MockOutputs,
 }
 
-#[async_trait]
-impl Event for MemorySink {
-    async fn send(&self, event: ProcessedEvent) -> Result<(), CaptureError> {
-        self.events.lock().unwrap().push(event);
-        Ok(())
-    }
-
-    async fn send_batch(&self, events: Vec<ProcessedEvent>) -> Result<(), CaptureError> {
-        self.events.lock().unwrap().extend(events);
-        Ok(())
-    }
+fn test_outputs(sink: &MemorySink) -> Arc<capture::outputs::AnalyticsFamilyOutputs> {
+    let row = || Arc::new(sink.outputs.clone());
+    Arc::new(capture::outputs::AnalyticsFamilyOutputs {
+        analytics: row(),
+        ai: row(),
+        heatmaps: row(),
+        warnings: row(),
+        error_tracking: row(),
+    })
 }
 
 impl MemorySink {
-    fn events(&self) -> Vec<ProcessedEvent> {
-        self.events.lock().unwrap().clone()
+    fn events(&self) -> Vec<AddressedPayload> {
+        self.outputs.get_payloads()
+    }
+
+    /// Deserialize a captured payload back into the event it carries.
+    fn captured(p: &AddressedPayload) -> serde_json::Value {
+        serde_json::from_slice(&p.payload).expect("payload must deserialize")
     }
 }
 
@@ -127,7 +130,7 @@ async fn setup_router_with_limits(
         timesource,
         readiness,
         liveness,
-        Arc::new(sink.clone()),
+        test_outputs(&sink),
         redis,
         None,
         quota_limiter,
@@ -189,11 +192,12 @@ fn create_batch_payload_with_token(events: &[&str], token: &str) -> String {
     }
 }
 
-fn extract_captured_event_names(events: &[ProcessedEvent]) -> Vec<String> {
+fn extract_captured_event_names(events: &[AddressedPayload]) -> Vec<String> {
     events
         .iter()
         .map(|e| {
-            let event_data: Value = serde_json::from_str(&e.event.data).unwrap();
+            let cap = MemorySink::captured(e);
+            let event_data: Value = serde_json::from_str(cap["data"].as_str().unwrap()).unwrap();
             event_data["event"].as_str().unwrap().to_string()
         })
         .collect()
@@ -974,7 +978,8 @@ async fn test_survey_quota_handles_multiple_submission_groups() {
     let captured_events = sink.events();
     assert_eq!(captured_events.len(), 1);
 
-    let event_data: Value = serde_json::from_str(&captured_events[0].event.data).unwrap();
+    let cap = MemorySink::captured(&captured_events[0]);
+    let event_data: Value = serde_json::from_str(cap["data"].as_str().unwrap()).unwrap();
     assert_eq!(event_data["event"], "click");
 }
 
@@ -1183,7 +1188,7 @@ async fn test_survey_quota_cross_batch_first_submission_allowed() {
         timesource,
         readiness,
         liveness,
-        Arc::new(sink.clone()),
+        test_outputs(&sink),
         redis,
         None,
         quota_limiter,
@@ -1277,7 +1282,7 @@ async fn test_survey_quota_cross_batch_duplicate_submission_dropped() {
         timesource,
         readiness,
         liveness,
-        Arc::new(sink.clone()),
+        test_outputs(&sink),
         redis,
         None,
         quota_limiter,
@@ -1375,7 +1380,7 @@ async fn test_survey_quota_cross_batch_redis_error_fail_open() {
         timesource,
         readiness,
         liveness,
-        Arc::new(sink.clone()),
+        test_outputs(&sink),
         redis,
         None,
         quota_limiter,
@@ -1431,7 +1436,8 @@ async fn test_survey_quota_cross_batch_redis_error_fail_open() {
     let captured_events = sink.events();
     assert_eq!(captured_events.len(), 1);
 
-    let event_data: Value = serde_json::from_str(&captured_events[0].event.data).unwrap();
+    let cap = MemorySink::captured(&captured_events[0]);
+    let event_data: Value = serde_json::from_str(cap["data"].as_str().unwrap()).unwrap();
     assert_eq!(event_data["event"], "pageview");
 }
 
@@ -1810,7 +1816,7 @@ async fn test_ai_quota_cross_batch_redis_error_fail_open() {
         timesource,
         readiness,
         liveness,
-        Arc::new(sink.clone()),
+        test_outputs(&sink),
         redis,
         None,
         quota_limiter,
@@ -1866,7 +1872,8 @@ async fn test_ai_quota_cross_batch_redis_error_fail_open() {
     // So AI event should be dropped, only pageview remains
     let events = sink.events();
     assert_eq!(events.len(), 1);
-    let event_data: Value = serde_json::from_str(&events[0].event.data).unwrap();
+    let cap = MemorySink::captured(&events[0]);
+    let event_data: Value = serde_json::from_str(cap["data"].as_str().unwrap()).unwrap();
     assert_eq!(event_data["event"], "pageview");
 }
 

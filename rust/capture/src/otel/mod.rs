@@ -19,6 +19,7 @@ use tracing::{debug, instrument, warn, Span};
 use crate::api::{CaptureError, CaptureResponse, CaptureResponseCode};
 use crate::events::overflow_stamping::stamp_overflow_reason;
 use crate::extractors::extract_body_with_timeout;
+use crate::outputs::PublishesAi;
 use crate::prometheus::{report_dropped_events, report_internal_error_metrics};
 use crate::router::State as AppState;
 use crate::token::validate_token;
@@ -54,8 +55,8 @@ fn non_retryable_rejection(message: &str) -> Response {
 }
 
 #[instrument(skip(state, body), fields(span_count, body_size))]
-pub async fn otel_handler(
-    State(state): State<AppState>,
+pub async fn otel_handler<T: PublishesAi>(
+    State(state): State<AppState<T>>,
     ip: Option<InsecureClientIp>,
     headers: HeaderMap,
     body: Body,
@@ -215,11 +216,16 @@ pub async fn otel_handler(
         state.ai_events_overflow_limiter.as_ref(),
     );
 
-    state.sink.send_batch(processed_events).await.map_err(|e| {
-        report_internal_error_metrics(e.to_metric_tag(), "otel_sink");
-        warn!("Failed to send OTel events to Kafka: {:?}", e);
-        e.into_response()
-    })?;
+    metrics::histogram!("capture_event_batch_size").record(processed_events.len() as f64);
+    state
+        .outputs
+        .publish_folded(processed_events)
+        .await
+        .map_err(|e| {
+            report_internal_error_metrics(e.to_metric_tag(), "otel_sink");
+            warn!("Failed to send OTel events to Kafka: {:?}", e);
+            e.into_response()
+        })?;
 
     counter!("capture_ai_otel_events_ingested").increment(span_count as u64);
     counter!("capture_ai_otel_requests_success").increment(1);

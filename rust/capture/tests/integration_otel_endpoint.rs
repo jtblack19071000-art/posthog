@@ -1,20 +1,19 @@
 #[path = "common/integration_utils.rs"]
 mod integration_utils;
 
-use async_trait::async_trait;
 use axum_test_helper::TestClient;
 use capture::ai_s3::MockBlobStorage;
-use capture::api::CaptureError;
 use capture::config::{AiRouting, CaptureMode};
 use capture::event_restrictions::{
     EventRestrictionService, Pipeline, Restriction, RestrictionFilters, RestrictionManager,
     RestrictionScope, RestrictionType,
 };
+use capture::outputs::testing::MockOutputs;
+use capture::outputs::AddressedPayload;
+use capture::pipeline::{Address, AnalyticsLane};
 use capture::quota_limiters::{is_llm_event, CaptureQuotaLimiter, EventInfo};
-use capture::router::router;
-use capture::sinks::Event;
+use capture::router::ai_router;
 use capture::time::TimeSource;
-use capture::v0_request::{DataType, OverflowReason, ProcessedEvent};
 use chrono::{DateTime, Utc};
 use common_redis::MockRedisClient;
 use integration_utils::{test_lifecycle_handlers, DEFAULT_TEST_TIME};
@@ -44,34 +43,33 @@ impl TimeSource for FixedTime {
     }
 }
 
-#[derive(Clone)]
+/// Capturing produce surface: the crate's public [`MockOutputs`] runs the
+/// real prep path (lane resolution, serialization, headers), so assertions
+/// see the wire outcome. This wrapper keeps the old capturing-sink API.
+#[derive(Clone, Default)]
 struct CapturingSink {
-    events: Arc<tokio::sync::Mutex<Vec<ProcessedEvent>>>,
+    outputs: MockOutputs,
 }
 
 impl CapturingSink {
     fn new() -> Self {
-        Self {
-            events: Arc::new(tokio::sync::Mutex::new(Vec::new())),
-        }
+        Self::default()
     }
 
-    async fn get_events(&self) -> Vec<ProcessedEvent> {
-        self.events.lock().await.clone()
+    async fn get_events(&self) -> Vec<AddressedPayload> {
+        self.outputs.get_payloads()
     }
 }
 
-#[async_trait]
-impl Event for CapturingSink {
-    async fn send(&self, event: ProcessedEvent) -> Result<(), CaptureError> {
-        self.events.lock().await.push(event);
-        Ok(())
-    }
-
-    async fn send_batch(&self, events: Vec<ProcessedEvent>) -> Result<(), CaptureError> {
-        self.events.lock().await.extend(events);
-        Ok(())
-    }
+fn test_outputs(sink: &CapturingSink) -> Arc<capture::outputs::AnalyticsFamilyOutputs> {
+    let row = || Arc::new(sink.outputs.clone());
+    Arc::new(capture::outputs::AnalyticsFamilyOutputs {
+        analytics: row(),
+        ai: row(),
+        heatmaps: row(),
+        warnings: row(),
+        error_tracking: row(),
+    })
 }
 
 const TOKEN: &str = "phc_VXRzc3poSG9GZm1JenRianJ6TTJFZGh4OWY2QXzx9f3";
@@ -154,11 +152,11 @@ fn make_test_client_with_options(sink: &CapturingSink, options: TestClientOption
             .add_scoped_limiter(QuotaResource::LLMEvents, is_llm_event)
     });
 
-    let app = router(
+    let app = ai_router(
         timesource,
         readiness,
         liveness,
-        Arc::new(sink.clone()),
+        test_outputs(sink),
         redis,
         None, // global_rate_limiter_token_distinctid
         quota_limiter,
@@ -227,8 +225,12 @@ async fn send_request_with_client(client: &TestClient, request: &ExportTraceServ
     resp.status().as_u16()
 }
 
-fn parse_event_data(event: &ProcessedEvent) -> serde_json::Value {
-    serde_json::from_str(&event.event.data).expect("event data is valid JSON")
+fn captured(p: &AddressedPayload) -> common_types::CapturedEvent {
+    serde_json::from_slice(&p.payload).expect("payload must deserialize")
+}
+
+fn parse_event_data(event: &AddressedPayload) -> serde_json::Value {
+    serde_json::from_str(&captured(event).data).expect("event data is valid JSON")
 }
 
 fn make_single_span_request() -> ExportTraceServiceRequest {
@@ -324,11 +326,11 @@ async fn test_single_span_produces_one_event() {
     assert_eq!(events.len(), 1);
 
     let event = &events[0];
-    assert_eq!(event.event.token, TOKEN);
-    assert_eq!(event.event.event, "$ai_generation");
-    assert_eq!(event.event.distinct_id, "user-1");
-    assert_eq!(event.metadata.data_type, DataType::AnalyticsMain);
-    assert_eq!(event.metadata.event_name, "$ai_generation");
+    let cap = captured(event);
+    assert_eq!(cap.token, TOKEN);
+    assert_eq!(cap.event, "$ai_generation");
+    assert_eq!(cap.distinct_id, "user-1");
+    assert_eq!(event.address, Address::Analytics(AnalyticsLane::Main));
 
     let data = parse_event_data(event);
     assert_eq!(
@@ -397,9 +399,9 @@ async fn test_multiple_spans_produce_multiple_events() {
     let events = sink.get_events().await;
     assert_eq!(events.len(), 3);
 
-    assert_eq!(events[0].event.event, "$ai_generation");
-    assert_eq!(events[1].event.event, "$ai_embedding");
-    assert_eq!(events[2].event.event, "$ai_span");
+    assert_eq!(captured(&events[0]).event, "$ai_generation");
+    assert_eq!(captured(&events[1]).event, "$ai_embedding");
+    assert_eq!(captured(&events[2]).event, "$ai_span");
 
     let data1 = parse_event_data(&events[1]);
     assert_eq!(data1["properties"]["$ai_parent_id"], "0101010101010101");
@@ -610,7 +612,7 @@ async fn test_mixed_requests_only_emit_relevant_ai_spans() {
 
     let events = sink.get_events().await;
     assert_eq!(events.len(), 1);
-    assert_eq!(events[0].event.event, "$ai_generation");
+    assert_eq!(captured(&events[0]).event, "$ai_generation");
 }
 
 #[tokio::test]
@@ -961,7 +963,7 @@ async fn test_restriction_types() {
         restriction_type: RestrictionType,
         args: Option<serde_json::Value>,
         expected_status: u16,
-        check: fn(&[ProcessedEvent]) -> bool,
+        check: fn(&[AddressedPayload]) -> bool,
     }
 
     let cases = [
@@ -977,21 +979,28 @@ async fn test_restriction_types() {
             restriction_type: RestrictionType::ForceOverflow,
             args: None,
             expected_status: 200,
-            check: |events| events.len() == 1 && events[0].metadata.force_overflow,
+            check: |events| {
+                events.len() == 1
+                    && events[0].address == Address::Analytics(AnalyticsLane::Overflow)
+            },
         },
         Case {
             name: "skip_person_processing",
             restriction_type: RestrictionType::SkipPersonProcessing,
             args: None,
             expected_status: 200,
-            check: |events| events.len() == 1 && events[0].metadata.skip_person_processing,
+            check: |events| {
+                events.len() == 1 && events[0].headers.force_disable_person_processing == Some(true)
+            },
         },
         Case {
             name: "redirect_to_dlq",
             restriction_type: RestrictionType::RedirectToDlq,
             args: None,
             expected_status: 200,
-            check: |events| events.len() == 1 && events[0].metadata.redirect_to_dlq,
+            check: |events| {
+                events.len() == 1 && events[0].address == Address::Analytics(AnalyticsLane::Dlq)
+            },
         },
         Case {
             name: "redirect_to_topic",
@@ -1000,7 +1009,11 @@ async fn test_restriction_types() {
             expected_status: 200,
             check: |events| {
                 events.len() == 1
-                    && events[0].metadata.redirect_to_topic == Some("custom_topic".to_string())
+                    && events[0].address
+                        == Address::Custom {
+                            pipeline: capture::pipeline::Pipeline::Analytics,
+                            topic: "custom_topic".to_string(),
+                        }
             },
         },
     ];
@@ -1163,15 +1176,19 @@ async fn test_otel_batch_with_hot_token_stamps_force_limited_on_every_span() {
 
     for (i, event) in events.iter().enumerate() {
         assert_eq!(
-            event.metadata.overflow_reason,
-            Some(OverflowReason::ForceLimited),
-            "span[{i}] must be stamped ForceLimited"
+            event.address,
+            Address::Analytics(AnalyticsLane::Overflow),
+            "span[{i}] must be rerouted to overflow (ForceLimited)"
         );
         assert!(
-            event.metadata.skip_person_processing,
-            "span[{i}] ForceLimited implies skip_person_processing"
+            event.key.is_none(),
+            "span[{i}] ForceLimited drops the partition key"
         );
-        assert_eq!(event.metadata.data_type, DataType::AnalyticsMain);
+        assert_eq!(
+            event.headers.force_disable_person_processing,
+            Some(true),
+            "span[{i}] ForceLimited implies person processing disabled"
+        );
     }
 }
 
@@ -1205,20 +1222,23 @@ async fn test_otel_batch_rate_limited_key_stamps_overbudget_spans() {
     assert_eq!(events.len(), 3);
 
     assert_eq!(
-        events[0].metadata.overflow_reason, None,
+        events[0].address,
+        Address::Analytics(AnalyticsLane::Main),
         "first span fits within the burst"
     );
     for (i, event) in events.iter().enumerate().skip(1) {
         assert_eq!(
-            event.metadata.overflow_reason,
-            Some(OverflowReason::RateLimited {
-                preserve_locality: true
-            }),
-            "span[{i}] must be stamped RateLimited{{preserve_locality: true}}"
+            event.address,
+            Address::Analytics(AnalyticsLane::Overflow),
+            "span[{i}] must be rerouted to overflow (RateLimited)"
         );
         assert!(
-            !event.metadata.skip_person_processing,
-            "span[{i}] RateLimited does NOT imply skip_person_processing"
+            event.key.is_some(),
+            "span[{i}] preserve_locality keeps the partition key"
+        );
+        assert_eq!(
+            event.headers.force_disable_person_processing, None,
+            "span[{i}] RateLimited does NOT disable person processing"
         );
     }
 }
@@ -1237,7 +1257,7 @@ async fn test_otel_batch_without_overflow_limiter_leaves_reason_none() {
     let events = sink.get_events().await;
     assert_eq!(events.len(), 3);
     for event in &events {
-        assert_eq!(event.metadata.overflow_reason, None);
-        assert!(!event.metadata.skip_person_processing);
+        assert_eq!(event.address, Address::Analytics(AnalyticsLane::Main));
+        assert_eq!(event.headers.force_disable_person_processing, None);
     }
 }

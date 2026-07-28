@@ -1,11 +1,9 @@
-use std::borrow::Cow;
-use std::collections::HashMap;
-use std::fmt;
+//! The v1 destination vocabulary. `Destination` is decided during v1
+//! processing and bridges onto the shared [`Address`] via [`Destination::as_address`];
+//! everything downstream of that bridge is the shared outputs machinery.
 
-use common_types::CapturedEventHeaders;
-use uuid::Uuid;
-
-use crate::event_restrictions::Pipeline;
+use crate::event_restrictions::Pipeline as RestrictionPipeline;
+use crate::pipeline::{Address, AiLane, AnalyticsLane, BasicLane, Pipeline};
 
 /// Kafka topic routing for a processed event.
 /// `Drop` means the event should not be produced at all.
@@ -39,19 +37,43 @@ impl Destination {
         matches!(self, Self::AnalyticsMain | Self::AnalyticsHistorical)
     }
 
+    /// Map this v1 destination onto the shared [`Address`] so topic
+    /// resolution goes through the one
+    /// [`TopicTable`](crate::outputs::topics::TopicTable) instead of a parallel
+    /// `topic_for` match. `Drop` has no address and returns `None`. v1 is
+    /// analytics-only, so it never produces a replay address.
+    pub fn as_address(&self) -> Option<Address> {
+        Some(match self {
+            Self::AnalyticsMain => Address::Analytics(AnalyticsLane::Main),
+            Self::AnalyticsHistorical => Address::Analytics(AnalyticsLane::Historical),
+            Self::Overflow => Address::Analytics(AnalyticsLane::Overflow),
+            Self::Dlq => Address::Analytics(AnalyticsLane::Dlq),
+            Self::ExceptionErrorTracking => Address::ErrorTracking(BasicLane::Main),
+            Self::HeatmapMain => Address::Heatmaps(BasicLane::Main),
+            Self::ClientIngestionWarning => Address::Warnings(BasicLane::Main),
+            Self::AiEvents => Address::Ai(AiLane::Main),
+            Self::AiEventsOverflow => Address::Ai(AiLane::Overflow),
+            Self::Custom(topic) => Address::Custom {
+                pipeline: Pipeline::Analytics,
+                topic: topic.clone(),
+            },
+            Self::Drop => return None,
+        })
+    }
+
     /// Restriction pipeline this destination is governed by, if any. Mirrors
     /// legacy `DataType::pipeline`: the AI lane (including its overflow arm)
     /// consults ai-scoped restrictions, the analytics lanes consult analytics
     /// ones. `None` destinations flow through unrestricted — either they have
     /// no shared restriction config (heatmaps, ingestion warnings) or they are
     /// themselves restriction/terminal outcomes (Dlq, Custom, Drop).
-    pub fn pipeline(&self) -> Option<Pipeline> {
+    pub fn pipeline(&self) -> Option<RestrictionPipeline> {
         match self {
             Self::AnalyticsMain | Self::AnalyticsHistorical | Self::Overflow => {
-                Some(Pipeline::Analytics)
+                Some(RestrictionPipeline::Analytics)
             }
-            Self::AiEvents | Self::AiEventsOverflow => Some(Pipeline::Ai),
-            Self::ExceptionErrorTracking => Some(Pipeline::ErrorTracking),
+            Self::AiEvents | Self::AiEventsOverflow => Some(RestrictionPipeline::Ai),
+            Self::ExceptionErrorTracking => Some(RestrictionPipeline::ErrorTracking),
             Self::HeatmapMain | Self::ClientIngestionWarning | Self::Dlq | Self::Custom(_) => None,
             Self::Drop => None,
         }
@@ -79,6 +101,58 @@ impl Destination {
 #[cfg(test)]
 mod destination_tests {
     use super::Destination;
+    use crate::pipeline::{Address, AiLane, AnalyticsLane, BasicLane, Pipeline};
+
+    /// Every non-`Drop` destination bridges to a shared `Address`, and `Drop`
+    /// maps to `None`. This is the seam that lets the v1 stack resolve topics
+    /// through the one `TopicTable`.
+    #[test]
+    fn as_address_bridges_every_destination() {
+        assert_eq!(
+            Destination::AnalyticsMain.as_address(),
+            Some(Address::Analytics(AnalyticsLane::Main))
+        );
+        assert_eq!(
+            Destination::AnalyticsHistorical.as_address(),
+            Some(Address::Analytics(AnalyticsLane::Historical))
+        );
+        assert_eq!(
+            Destination::Overflow.as_address(),
+            Some(Address::Analytics(AnalyticsLane::Overflow))
+        );
+        assert_eq!(
+            Destination::Dlq.as_address(),
+            Some(Address::Analytics(AnalyticsLane::Dlq))
+        );
+        assert_eq!(
+            Destination::ExceptionErrorTracking.as_address(),
+            Some(Address::ErrorTracking(BasicLane::Main))
+        );
+        assert_eq!(
+            Destination::HeatmapMain.as_address(),
+            Some(Address::Heatmaps(BasicLane::Main))
+        );
+        assert_eq!(
+            Destination::ClientIngestionWarning.as_address(),
+            Some(Address::Warnings(BasicLane::Main))
+        );
+        assert_eq!(
+            Destination::AiEvents.as_address(),
+            Some(Address::Ai(AiLane::Main))
+        );
+        assert_eq!(
+            Destination::AiEventsOverflow.as_address(),
+            Some(Address::Ai(AiLane::Overflow))
+        );
+        assert_eq!(
+            Destination::Custom("t".to_string()).as_address(),
+            Some(Address::Custom {
+                pipeline: Pipeline::Analytics,
+                topic: "t".to_string(),
+            })
+        );
+        assert_eq!(Destination::Drop.as_address(), None);
+    }
 
     #[test]
     fn is_analytics_pipeline_true_for_main_and_historical() {
@@ -170,191 +244,3 @@ impl Outcome {
 // ---------------------------------------------------------------------------
 // SinkResult
 // ---------------------------------------------------------------------------
-
-/// Backend-agnostic trait for introspecting per-event publish results.
-pub trait SinkResult: Send + Sync {
-    /// Correlation key -- the originating event's UUID.
-    fn key(&self) -> Uuid;
-
-    fn outcome(&self) -> Outcome;
-
-    /// Stable, low-cardinality tag for metrics. None on success.
-    fn cause(&self) -> Option<&'static str>;
-
-    /// Rich human-readable error detail for logging. None on success.
-    fn detail(&self) -> Option<Cow<'_, str>>;
-
-    /// Time between batch enqueue and this event's ack completion.
-    /// None if the event never entered the ack path (immediate error).
-    fn elapsed(&self) -> Option<std::time::Duration>;
-}
-
-// ---------------------------------------------------------------------------
-// PreparedEvent
-// ---------------------------------------------------------------------------
-
-/// Storage-agnostic, fully-owned output of the serialize step. Produced by
-/// [`serialize_batch`](super::prepare::serialize_batch) and consumed by any
-/// [`Sink`](super::sink::Sink). Owns its payload (`Bytes`) so it can be cloned
-/// across multiple sinks (dual-write) without re-encoding and moved into
-/// spawned tasks. The Sink resolves `destination` to a concrete backend target
-/// and applies its own routing policy (e.g. nulling `partition_key`).
-#[derive(Debug, Clone)]
-pub struct PreparedEvent {
-    pub uuid: Uuid,
-    pub destination: Destination,
-    pub payload: bytes::Bytes,
-    pub headers: CapturedEventHeaders,
-    /// Raw key; the Sink decides whether to use or null it per routing policy.
-    pub partition_key: String,
-}
-
-// ---------------------------------------------------------------------------
-// SerializationFailure
-// ---------------------------------------------------------------------------
-
-/// `SinkResult` for an event that failed during the serialize step (before any
-/// sink saw it). Always fatal (non-retriable) and has no ack latency.
-#[derive(Debug, Clone)]
-pub struct SerializationFailure {
-    uuid: Uuid,
-    cause: &'static str,
-    detail: String,
-}
-
-impl SerializationFailure {
-    pub fn from_error(uuid: Uuid, detail: String) -> Self {
-        Self {
-            uuid,
-            cause: "serialization_failed",
-            detail,
-        }
-    }
-
-    pub fn panicked(uuid: Uuid) -> Self {
-        Self {
-            uuid,
-            cause: "serialization_panic",
-            detail: "serialization task panicked".to_string(),
-        }
-    }
-
-    pub fn is_panic(&self) -> bool {
-        self.cause == "serialization_panic"
-    }
-
-    pub fn uuid(&self) -> Uuid {
-        self.uuid
-    }
-
-    pub fn detail_str(&self) -> &str {
-        &self.detail
-    }
-}
-
-impl SinkResult for SerializationFailure {
-    fn key(&self) -> Uuid {
-        self.uuid
-    }
-
-    fn outcome(&self) -> Outcome {
-        Outcome::FatalError
-    }
-
-    fn cause(&self) -> Option<&'static str> {
-        Some(self.cause)
-    }
-
-    fn detail(&self) -> Option<Cow<'_, str>> {
-        Some(Cow::Borrowed(&self.detail))
-    }
-
-    fn elapsed(&self) -> Option<std::time::Duration> {
-        None
-    }
-}
-
-// ---------------------------------------------------------------------------
-// BatchSummary
-// ---------------------------------------------------------------------------
-
-/// Aggregated stats for a batch of publish results.
-pub struct BatchSummary {
-    pub total: usize,
-    pub succeeded: usize,
-    pub retriable: usize,
-    pub fatal: usize,
-    pub timed_out: usize,
-    /// Counts keyed by cause tag (e.g. "queue_full", "timeout").
-    pub errors: HashMap<&'static str, usize>,
-}
-
-impl BatchSummary {
-    pub fn from_results(results: &[Box<dyn SinkResult>]) -> Self {
-        let mut succeeded = 0usize;
-        let mut retriable = 0usize;
-        let mut fatal = 0usize;
-        let mut timed_out = 0usize;
-        let mut errors: HashMap<&'static str, usize> = HashMap::new();
-
-        for r in results {
-            match r.outcome() {
-                Outcome::Success => succeeded += 1,
-                Outcome::Timeout => {
-                    timed_out += 1;
-                    if let Some(tag) = r.cause() {
-                        *errors.entry(tag).or_default() += 1;
-                    }
-                }
-                Outcome::RetriableError => {
-                    retriable += 1;
-                    if let Some(tag) = r.cause() {
-                        *errors.entry(tag).or_default() += 1;
-                    }
-                }
-                Outcome::FatalError => {
-                    fatal += 1;
-                    if let Some(tag) = r.cause() {
-                        *errors.entry(tag).or_default() += 1;
-                    }
-                }
-            }
-        }
-
-        Self {
-            total: results.len(),
-            succeeded,
-            retriable,
-            fatal,
-            timed_out,
-            errors,
-        }
-    }
-
-    pub fn all_ok(&self) -> bool {
-        self.retriable == 0 && self.fatal == 0 && self.timed_out == 0
-    }
-}
-
-impl fmt::Display for BatchSummary {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{} total, {} ok, {} retriable, {} fatal, {} timed_out",
-            self.total, self.succeeded, self.retriable, self.fatal, self.timed_out
-        )?;
-        if !self.errors.is_empty() {
-            let mut pairs: Vec<_> = self.errors.iter().collect();
-            pairs.sort_by_key(|(_, count)| std::cmp::Reverse(**count));
-            write!(f, " (")?;
-            for (i, (tag, count)) in pairs.iter().enumerate() {
-                if i > 0 {
-                    write!(f, ", ")?;
-                }
-                write!(f, "{}={}", tag, count)?;
-            }
-            write!(f, ")")?;
-        }
-        Ok(())
-    }
-}

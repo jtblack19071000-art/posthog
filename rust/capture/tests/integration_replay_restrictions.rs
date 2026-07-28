@@ -1,21 +1,19 @@
 #[path = "common/integration_utils.rs"]
 mod integration_utils;
 
-use async_trait::async_trait;
 use axum::http::StatusCode;
 use axum::Router;
 use axum_test_helper::TestClient;
-use capture::api::CaptureError;
 use capture::config::{AiRouting, CaptureMode};
 use capture::event_restrictions::{
     EventRestrictionService, Pipeline, Restriction, RestrictionManager, RestrictionScope,
     RestrictionType,
 };
+use capture::outputs::testing::MockOutputs;
+use capture::outputs::AddressedPayload;
 use capture::quota_limiters::CaptureQuotaLimiter;
-use capture::router::router;
-use capture::sinks::Event;
+use capture::router::session_replay_router;
 use capture::time::TimeSource;
-use capture::v0_request::{DataType, ProcessedEvent};
 use chrono::{DateTime, Utc};
 use common_redis::MockRedisClient;
 use integration_utils::{test_lifecycle_handlers, DEFAULT_CONFIG, DEFAULT_TEST_TIME};
@@ -35,34 +33,28 @@ impl TimeSource for FixedTime {
     }
 }
 
-#[derive(Clone)]
+/// Capturing produce surface: the crate's public [`MockOutputs`] runs the
+/// real prep path (lane resolution, serialization, headers), so assertions
+/// see the wire outcome. This wrapper keeps the old capturing-sink API.
+#[derive(Clone, Default)]
 struct CapturingSink {
-    events: Arc<tokio::sync::Mutex<Vec<ProcessedEvent>>>,
+    outputs: MockOutputs,
 }
 
 impl CapturingSink {
     fn new() -> Self {
-        Self {
-            events: Arc::new(tokio::sync::Mutex::new(Vec::new())),
-        }
+        Self::default()
     }
 
-    async fn get_events(&self) -> Vec<ProcessedEvent> {
-        self.events.lock().await.clone()
+    async fn get_events(&self) -> Vec<AddressedPayload> {
+        self.outputs.get_payloads()
     }
 }
 
-#[async_trait]
-impl Event for CapturingSink {
-    async fn send(&self, event: ProcessedEvent) -> Result<(), CaptureError> {
-        self.events.lock().await.push(event);
-        Ok(())
-    }
-
-    async fn send_batch(&self, events: Vec<ProcessedEvent>) -> Result<(), CaptureError> {
-        self.events.lock().await.extend(events);
-        Ok(())
-    }
+fn test_outputs(sink: &CapturingSink) -> Arc<capture::outputs::SessionReplayOutputs> {
+    Arc::new(capture::outputs::SessionReplayOutputs {
+        session_replay: Arc::new(sink.outputs.clone()),
+    })
 }
 
 async fn setup_recordings_router_with_restriction(
@@ -101,11 +93,11 @@ async fn setup_recordings_router_with_restriction(
     );
     service.update(manager).await;
 
-    let router = router(
+    let router = session_replay_router(
         timesource,
         readiness,
         liveness,
-        Arc::new(sink),
+        test_outputs(&sink),
         redis,
         None, // global_rate_limiter_token_distinctid
         quota_limiter,
@@ -161,8 +153,7 @@ struct ExpectedEvent<'a> {
     distinct_id: &'a str,
     event_name: &'a str,
     session_id: &'a str,
-    // ProcessedEventMetadata fields
-    data_type: DataType,
+    // Routing expectations
     force_overflow: bool,
     skip_person_processing: bool,
     redirect_to_dlq: bool,
@@ -171,61 +162,67 @@ struct ExpectedEvent<'a> {
     expected_properties: Option<Value>,
 }
 
-fn assert_event(event: &ProcessedEvent, expected: &ExpectedEvent) {
-    // Assert CapturedEvent fields
-    assert_eq!(event.event.token, expected.token, "token mismatch");
+fn assert_event(payload: &AddressedPayload, expected: &ExpectedEvent) {
+    // Assert event content by deserializing the payload back.
+    let event: Value =
+        serde_json::from_slice(&payload.payload).expect("payload should be valid JSON");
+    assert_eq!(event["token"], expected.token, "token mismatch");
     assert_eq!(
-        event.event.distinct_id, expected.distinct_id,
+        event["distinct_id"], expected.distinct_id,
         "distinct_id mismatch"
     );
-    assert_eq!(
-        event.event.event, expected.event_name,
-        "event name mismatch"
+    assert_eq!(event["event"], expected.event_name, "event name mismatch");
+    assert!(
+        !event["ip"].as_str().unwrap_or_default().is_empty(),
+        "ip should not be empty"
     );
-    assert_eq!(
-        event.event.session_id.as_deref(),
-        Some(expected.session_id),
-        "session_id mismatch"
+    assert!(
+        !event["now"].as_str().unwrap_or_default().is_empty(),
+        "now should not be empty"
     );
-    assert!(!event.event.ip.is_empty(), "ip should not be empty");
-    assert!(!event.event.now.is_empty(), "now should not be empty");
-    assert!(!event.event.data.is_empty(), "data should not be empty");
+    let data_str = event["data"].as_str().expect("data should be a string");
+    assert!(!data_str.is_empty(), "data should not be empty");
 
-    // Assert ProcessedEventMetadata fields
+    // Replay partitions on the session id — except redirects (dlq / custom
+    // topic), which partition on the event key like every other pipeline.
+    if !expected.redirect_to_dlq && expected.redirect_to_topic.is_none() {
+        assert_eq!(
+            payload.key.as_deref(),
+            Some(expected.session_id),
+            "session partition key mismatch"
+        );
+    }
+
+    // Assert the routing outcome the declarative expectations imply: the
+    // record's topic and person-processing header carry what used to be
+    // metadata stamps.
+    use capture::pipeline::{Address, Pipeline as CapPipeline, SessionReplayLane};
+    let expected_address = if expected.redirect_to_dlq {
+        Address::SessionReplay(SessionReplayLane::Dlq)
+    } else if let Some(topic) = &expected.redirect_to_topic {
+        Address::Custom {
+            pipeline: CapPipeline::SessionReplay,
+            topic: topic.clone(),
+        }
+    } else if expected.force_overflow {
+        Address::SessionReplay(SessionReplayLane::Overflow)
+    } else {
+        Address::SessionReplay(SessionReplayLane::Main)
+    };
+    assert_eq!(payload.address, expected_address, "address mismatch");
     assert_eq!(
-        event.metadata.data_type, expected.data_type,
-        "data_type mismatch"
-    );
-    assert_eq!(
-        event.metadata.event_name, expected.event_name,
-        "metadata.event_name mismatch"
-    );
-    assert_eq!(
-        event.metadata.session_id.as_deref(),
-        Some(expected.session_id),
-        "metadata.session_id mismatch"
-    );
-    assert_eq!(
-        event.metadata.force_overflow, expected.force_overflow,
-        "force_overflow mismatch"
-    );
-    assert_eq!(
-        event.metadata.skip_person_processing, expected.skip_person_processing,
-        "skip_person_processing mismatch"
-    );
-    assert_eq!(
-        event.metadata.redirect_to_dlq, expected.redirect_to_dlq,
-        "redirect_to_dlq mismatch"
-    );
-    assert_eq!(
-        event.metadata.redirect_to_topic, expected.redirect_to_topic,
-        "redirect_to_topic mismatch"
+        payload.headers.force_disable_person_processing,
+        if expected.skip_person_processing {
+            Some(true)
+        } else {
+            None
+        },
+        "person-processing header mismatch"
     );
 
     // Assert properties in event data
     if let Some(expected_props) = &expected.expected_properties {
-        let data: Value =
-            serde_json::from_str(&event.event.data).expect("event.data should be valid JSON");
+        let data: Value = serde_json::from_str(data_str).expect("event.data should be valid JSON");
         let actual_props = data
             .get("properties")
             .expect("event data should have properties");
@@ -295,7 +292,6 @@ async fn test_recordings_redirect_to_dlq_restriction() {
             distinct_id: "test_user",
             event_name: "$snapshot_items",
             session_id: &session_id,
-            data_type: DataType::SnapshotMain,
             force_overflow: false,
             skip_person_processing: false,
             redirect_to_dlq: true,
@@ -337,7 +333,6 @@ async fn test_recordings_force_overflow_restriction() {
             distinct_id: "test_user",
             event_name: "$snapshot_items",
             session_id: &session_id,
-            data_type: DataType::SnapshotMain,
             force_overflow: true,
             skip_person_processing: false,
             redirect_to_dlq: false,
@@ -381,7 +376,6 @@ async fn test_recordings_skip_person_processing_restriction() {
             distinct_id: "test_user",
             event_name: "$snapshot_items",
             session_id: &session_id,
-            data_type: DataType::SnapshotMain,
             force_overflow: false,
             skip_person_processing: true,
             redirect_to_dlq: false,
@@ -427,7 +421,6 @@ async fn test_recordings_restriction_does_not_apply_to_other_tokens() {
             distinct_id: "test_user",
             event_name: "$snapshot_items",
             session_id: &session_id,
-            data_type: DataType::SnapshotMain,
             force_overflow: false,
             skip_person_processing: false,
             redirect_to_dlq: false,
@@ -475,11 +468,11 @@ async fn setup_recordings_router_with_redirect_to_topic(
     );
     service.update(manager).await;
 
-    let router = router(
+    let router = session_replay_router(
         timesource,
         readiness,
         liveness,
-        Arc::new(sink),
+        test_outputs(&sink),
         redis,
         None, // global_rate_limiter_token_distinctid
         quota_limiter,
@@ -544,7 +537,6 @@ async fn test_recordings_redirect_to_topic_restriction() {
             distinct_id: "test_user",
             event_name: "$snapshot_items",
             session_id: &session_id,
-            data_type: DataType::SnapshotMain,
             force_overflow: false,
             skip_person_processing: false,
             redirect_to_dlq: false,

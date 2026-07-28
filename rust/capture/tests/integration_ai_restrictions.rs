@@ -1,22 +1,21 @@
 #[path = "common/integration_utils.rs"]
 mod integration_utils;
 
-use async_trait::async_trait;
 use axum::http::StatusCode;
 use axum::Router;
 use axum_test_helper::TestClient;
 use capture::ai_s3::{BlobStorage, MockBlobStorage};
-use capture::api::CaptureError;
 use capture::config::{AiRouting, CaptureMode};
 use capture::event_restrictions::{
     EventRestrictionService, Pipeline, Restriction, RestrictionManager, RestrictionScope,
     RestrictionType,
 };
+use capture::outputs::testing::MockOutputs;
+use capture::outputs::AddressedPayload;
 use capture::quota_limiters::CaptureQuotaLimiter;
-use capture::router::router;
-use capture::sinks::Event;
+use capture::router::ai_router;
 use capture::time::TimeSource;
-use capture::v0_request::{DataType, OverflowReason, ProcessedEvent};
+use capture::v0_request::DataType;
 use chrono::{DateTime, Utc};
 use common_redis::MockRedisClient;
 use futures::StreamExt;
@@ -49,34 +48,33 @@ impl TimeSource for FixedTime {
     }
 }
 
-#[derive(Clone)]
+/// Capturing produce surface: the crate's public [`MockOutputs`] runs the
+/// real prep path (lane resolution, serialization, headers), so assertions
+/// see the wire outcome. This wrapper keeps the old capturing-sink API.
+#[derive(Clone, Default)]
 struct CapturingSink {
-    events: Arc<tokio::sync::Mutex<Vec<ProcessedEvent>>>,
+    outputs: MockOutputs,
 }
 
 impl CapturingSink {
     fn new() -> Self {
-        Self {
-            events: Arc::new(tokio::sync::Mutex::new(Vec::new())),
-        }
+        Self::default()
     }
 
-    async fn get_events(&self) -> Vec<ProcessedEvent> {
-        self.events.lock().await.clone()
+    async fn get_events(&self) -> Vec<AddressedPayload> {
+        self.outputs.get_payloads()
     }
 }
 
-#[async_trait]
-impl Event for CapturingSink {
-    async fn send(&self, event: ProcessedEvent) -> Result<(), CaptureError> {
-        self.events.lock().await.push(event);
-        Ok(())
-    }
-
-    async fn send_batch(&self, events: Vec<ProcessedEvent>) -> Result<(), CaptureError> {
-        self.events.lock().await.extend(events);
-        Ok(())
-    }
+fn test_outputs(sink: &CapturingSink) -> Arc<capture::outputs::AnalyticsFamilyOutputs> {
+    let row = || Arc::new(sink.outputs.clone());
+    Arc::new(capture::outputs::AnalyticsFamilyOutputs {
+        analytics: row(),
+        ai: row(),
+        heatmaps: row(),
+        warnings: row(),
+        error_tracking: row(),
+    })
 }
 
 async fn send_multipart_request(
@@ -165,11 +163,11 @@ async fn setup_ai_router_with_restriction(
     );
     service.update(manager).await;
 
-    let router = router(
+    let router = ai_router(
         timesource,
         readiness,
         liveness,
-        Arc::new(sink),
+        test_outputs(&sink),
         redis,
         None, // global_rate_limiter_token_distinctid
         quota_limiter,
@@ -219,51 +217,79 @@ struct ExpectedEvent<'a> {
     expected_properties: Option<Value>,
 }
 
-fn assert_event(event: &ProcessedEvent, expected: &ExpectedEvent) {
-    // Assert CapturedEvent fields
-    assert_eq!(event.event.token, expected.token, "token mismatch");
+fn assert_event(payload: &AddressedPayload, expected: &ExpectedEvent) {
+    // Assert event content by deserializing the payload back.
+    let event: Value =
+        serde_json::from_slice(&payload.payload).expect("payload should be valid JSON");
+    assert_eq!(event["token"], expected.token, "token mismatch");
     assert_eq!(
-        event.event.distinct_id, expected.distinct_id,
+        event["distinct_id"], expected.distinct_id,
         "distinct_id mismatch"
     );
-    assert_eq!(
-        event.event.event, expected.event_name,
-        "event name mismatch"
+    assert_eq!(event["event"], expected.event_name, "event name mismatch");
+    assert!(
+        !event["ip"].as_str().unwrap_or_default().is_empty(),
+        "ip should not be empty"
     );
-    assert!(!event.event.ip.is_empty(), "ip should not be empty");
-    assert!(!event.event.now.is_empty(), "now should not be empty");
-    assert!(!event.event.data.is_empty(), "data should not be empty");
+    assert!(
+        !event["now"].as_str().unwrap_or_default().is_empty(),
+        "now should not be empty"
+    );
+    let data_str = event["data"].as_str().expect("data should be a string");
+    assert!(!data_str.is_empty(), "data should not be empty");
 
-    // Assert ProcessedEventMetadata fields
+    // Assert the routing outcome the declarative expectations imply: the
+    // record's topic and person-processing header carry what used to be
+    // metadata stamps.
+    use capture::pipeline::{Address, AiLane, AnalyticsLane, BasicLane, Pipeline as CapPipeline};
+    // AI membership follows the stamped data type, not the event name: the
+    // AI ingress stamps AnalyticsMain, so its events land on the analytics
+    // lanes. Only `AiRouting`-diverted batch events carry `AiEvents`; none of
+    // this file's cases arm the divert, so the AI arms cover exhaustiveness.
+    let ai = expected.data_type == DataType::AiEvents;
+    let expected_address = if expected.redirect_to_dlq {
+        if ai {
+            Address::Ai(AiLane::Dlq)
+        } else {
+            Address::Analytics(AnalyticsLane::Dlq)
+        }
+    } else if let Some(topic) = &expected.redirect_to_topic {
+        Address::Custom {
+            pipeline: if ai {
+                CapPipeline::Ai
+            } else {
+                CapPipeline::Analytics
+            },
+            topic: topic.clone(),
+        }
+    } else if expected.force_overflow && !ai {
+        Address::Analytics(AnalyticsLane::Overflow)
+    } else {
+        match expected.data_type {
+            DataType::AnalyticsMain | DataType::SnapshotMain => {
+                Address::Analytics(AnalyticsLane::Main)
+            }
+            DataType::AiEvents => Address::Ai(AiLane::Main),
+            DataType::AnalyticsHistorical => Address::Analytics(AnalyticsLane::Historical),
+            DataType::HeatmapMain => Address::Heatmaps(BasicLane::Main),
+            DataType::ClientIngestionWarning => Address::Warnings(BasicLane::Main),
+            DataType::ExceptionErrorTracking => Address::ErrorTracking(BasicLane::Main),
+        }
+    };
+    assert_eq!(payload.address, expected_address, "address mismatch");
     assert_eq!(
-        event.metadata.data_type, expected.data_type,
-        "data_type mismatch"
-    );
-    assert_eq!(
-        event.metadata.event_name, expected.event_name,
-        "metadata.event_name mismatch"
-    );
-    assert_eq!(
-        event.metadata.force_overflow, expected.force_overflow,
-        "force_overflow mismatch"
-    );
-    assert_eq!(
-        event.metadata.skip_person_processing, expected.skip_person_processing,
-        "skip_person_processing mismatch"
-    );
-    assert_eq!(
-        event.metadata.redirect_to_dlq, expected.redirect_to_dlq,
-        "redirect_to_dlq mismatch"
-    );
-    assert_eq!(
-        event.metadata.redirect_to_topic, expected.redirect_to_topic,
-        "redirect_to_topic mismatch"
+        payload.headers.force_disable_person_processing,
+        if expected.skip_person_processing {
+            Some(true)
+        } else {
+            None
+        },
+        "person-processing header mismatch"
     );
 
     // Assert properties in event data
     if let Some(expected_props) = &expected.expected_properties {
-        let data: Value =
-            serde_json::from_str(&event.event.data).expect("event.data should be valid JSON");
+        let data: Value = serde_json::from_str(data_str).expect("event.data should be valid JSON");
         let actual_props = data
             .get("properties")
             .expect("event data should have properties");
@@ -488,11 +514,11 @@ async fn setup_ai_router_with_redirect_to_topic(
     );
     service.update(manager).await;
 
-    let router = router(
+    let router = ai_router(
         timesource,
         readiness,
         liveness,
-        Arc::new(sink),
+        test_outputs(&sink),
         redis,
         None, // global_rate_limiter_token_distinctid
         quota_limiter,
@@ -570,11 +596,11 @@ async fn setup_ai_router_with_force_overflow_and_limiter(
     );
     service.update(manager).await;
 
-    let router = router(
+    let router = ai_router(
         timesource,
         readiness,
         liveness,
-        Arc::new(sink),
+        test_outputs(&sink),
         redis,
         None,
         quota_limiter,
@@ -661,11 +687,8 @@ async fn test_ai_force_overflow_restriction_wins_over_overflow_limiter() {
         },
     );
 
-    assert_eq!(
-        events[0].metadata.overflow_reason, None,
-        "force_overflow must short-circuit the limiter; overflow_reason stays None so the \
-         sink routes via the event_restriction branch (not the limiter branches)"
-    );
+    // force_overflow short-circuits the limiter: the overflow routing above
+    // comes from the event_restriction branch, not the limiter branches.
 }
 
 #[tokio::test]
@@ -706,15 +729,17 @@ async fn test_ai_endpoint_ignores_analytics_ai_routing_config() {
 
     let events = sink.get_events().await;
     assert_eq!(events.len(), 1);
+    use capture::pipeline::{Address, AnalyticsLane};
     assert_eq!(
-        events[0].metadata.data_type,
-        DataType::AnalyticsMain,
-        "analytics-deployment routing config must not divert AI-endpoint events"
+        events[0].address,
+        Address::Analytics(AnalyticsLane::Overflow),
+        "analytics-deployment routing config must not divert AI-endpoint \
+         events; the limiter keeps applying by AnalyticsMain rules, valve or \
+         not"
     );
     assert_eq!(
-        events[0].metadata.overflow_reason,
-        Some(OverflowReason::ForceLimited),
-        "the limiter must keep applying by AnalyticsMain rules, valve or not"
+        events[0].key, None,
+        "ForceLimited overflow nulls the partition key"
     );
 }
 

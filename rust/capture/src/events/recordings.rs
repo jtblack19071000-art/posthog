@@ -30,8 +30,8 @@ use crate::{
         AppliedRestrictions, EventContext as RestrictionEventContext, EventRestrictionService,
         Pipeline,
     },
+    outputs::PublishesSessionReplay,
     prometheus::report_dropped_events,
-    sinks,
     utils::uuid_v7_from_datetime,
     v0_request::{
         DataType, OverflowReason, ProcessedEvent, ProcessedEventMetadata, ProcessingContext,
@@ -206,8 +206,8 @@ impl HasEventName for RawRecording {
 /// on session_id that signals rerouting to the replay overflow topic.
 ///
 #[instrument(skip_all, fields(events = events.len(), session_id, request_id))]
-pub async fn process_replay_events(
-    sink: Arc<dyn sinks::Event + Send + Sync>,
+pub async fn process_replay_events<T: PublishesSessionReplay>(
+    outputs: Arc<T>,
     restriction_service: Option<EventRestrictionService>,
     replay_overflow_limiter: Option<Arc<RedisLimiter>>,
     events: Vec<RawRecording>,
@@ -432,7 +432,10 @@ pub async fn process_replay_events(
         historical_migration: context.historical_migration,
     };
 
-    sink.send(ProcessedEvent { metadata, event }).await?;
+    metrics::histogram!("capture_event_batch_size").record(1.0);
+    outputs
+        .publish_folded(vec![ProcessedEvent { metadata, event }])
+        .await?;
 
     debug_or_info!(chatty_debug_enabled, context=?context, "sent recordings CapturedEvent");
 
@@ -591,11 +594,13 @@ mod tests {
     use crate::event_restrictions::{
         EventRestrictionService, Restriction, RestrictionManager, RestrictionScope,
     };
-    use crate::sinks::test_sink::MockSink;
-    use crate::sinks::Event;
+    use crate::outputs::testing::MockOutputs;
+    use crate::outputs::topics::test_topics;
+    use crate::outputs::{PrepSpec, SessionReplayOutputs};
+    use crate::pipeline::{Address, SessionReplayLane};
     use common_redis::MockRedisClient;
     use limiters::redis::{QuotaResource, ServiceName, OVERFLOW_LIMITER_CACHE_KEY};
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
     use std::time::Duration;
 
     fn create_test_recording() -> RawRecording {
@@ -610,6 +615,10 @@ mod tests {
             }
         });
         serde_json::from_value(json).unwrap()
+    }
+
+    fn test_spec() -> PrepSpec {
+        PrepSpec::new(crate::config::EnvelopeCompression::None, false)
     }
 
     fn create_test_context() -> crate::v0_request::ProcessingContext {
@@ -630,9 +639,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_process_replay_events_drop_event_restriction() {
-        let events_captured = Arc::new(Mutex::new(Vec::new()));
-        let sink: Arc<dyn Event + Send + Sync> = Arc::new(MockSink {
-            events: events_captured.clone(),
+        let mock = MockOutputs::with_prep(test_spec());
+        let events_captured = mock.payloads.clone();
+        let sink = Arc::new(SessionReplayOutputs {
+            session_replay: Arc::new(mock),
         });
 
         let service = EventRestrictionService::new(
@@ -664,9 +674,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_process_replay_events_redirect_to_dlq_restriction() {
-        let events_captured = Arc::new(Mutex::new(Vec::new()));
-        let sink: Arc<dyn Event + Send + Sync> = Arc::new(MockSink {
-            events: events_captured.clone(),
+        let mock = MockOutputs::with_prep(test_spec());
+        let events_captured = mock.payloads.clone();
+        let sink = Arc::new(SessionReplayOutputs {
+            session_replay: Arc::new(mock),
         });
 
         let service = EventRestrictionService::new(
@@ -695,14 +706,18 @@ mod tests {
         assert!(result.is_ok());
         let captured = events_captured.lock().unwrap();
         assert_eq!(captured.len(), 1);
-        assert!(captured[0].metadata.redirect_to_dlq);
+        assert_eq!(
+            captured[0].address,
+            Address::SessionReplay(SessionReplayLane::Dlq)
+        );
     }
 
     #[tokio::test]
     async fn test_process_replay_events_force_overflow_restriction() {
-        let events_captured = Arc::new(Mutex::new(Vec::new()));
-        let sink: Arc<dyn Event + Send + Sync> = Arc::new(MockSink {
-            events: events_captured.clone(),
+        let mock = MockOutputs::with_prep(test_spec());
+        let events_captured = mock.payloads.clone();
+        let sink = Arc::new(SessionReplayOutputs {
+            session_replay: Arc::new(mock),
         });
 
         let service = EventRestrictionService::new(
@@ -731,14 +746,18 @@ mod tests {
         assert!(result.is_ok());
         let captured = events_captured.lock().unwrap();
         assert_eq!(captured.len(), 1);
-        assert!(captured[0].metadata.force_overflow);
+        assert_eq!(
+            captured[0].address,
+            Address::SessionReplay(SessionReplayLane::Overflow)
+        );
     }
 
     #[tokio::test]
     async fn test_process_replay_events_skip_person_processing_restriction() {
-        let events_captured = Arc::new(Mutex::new(Vec::new()));
-        let sink: Arc<dyn Event + Send + Sync> = Arc::new(MockSink {
-            events: events_captured.clone(),
+        let mock = MockOutputs::with_prep(test_spec());
+        let events_captured = mock.payloads.clone();
+        let sink = Arc::new(SessionReplayOutputs {
+            session_replay: Arc::new(mock),
         });
 
         let service = EventRestrictionService::new(
@@ -767,14 +786,18 @@ mod tests {
         assert!(result.is_ok());
         let captured = events_captured.lock().unwrap();
         assert_eq!(captured.len(), 1);
-        assert!(captured[0].metadata.skip_person_processing);
+        assert_eq!(
+            captured[0].headers.force_disable_person_processing,
+            Some(true)
+        );
     }
 
     #[tokio::test]
     async fn test_process_replay_events_no_restriction_service() {
-        let events_captured = Arc::new(Mutex::new(Vec::new()));
-        let sink: Arc<dyn Event + Send + Sync> = Arc::new(MockSink {
-            events: events_captured.clone(),
+        let mock = MockOutputs::with_prep(test_spec());
+        let events_captured = mock.payloads.clone();
+        let sink = Arc::new(SessionReplayOutputs {
+            session_replay: Arc::new(mock),
         });
 
         let recording = create_test_recording();
@@ -785,9 +808,11 @@ mod tests {
         assert!(result.is_ok());
         let captured = events_captured.lock().unwrap();
         assert_eq!(captured.len(), 1);
-        assert!(!captured[0].metadata.force_overflow);
-        assert!(!captured[0].metadata.skip_person_processing);
-        assert!(!captured[0].metadata.redirect_to_dlq);
+        assert_eq!(
+            captured[0].address,
+            Address::SessionReplay(SessionReplayLane::Main)
+        );
+        assert_eq!(captured[0].headers.force_disable_person_processing, None);
     }
 
     #[tokio::test]
@@ -801,9 +826,10 @@ mod tests {
             (None, None),
         ];
         for (stamp, expected) in cases {
-            let events_captured = Arc::new(Mutex::new(Vec::new()));
-            let sink: Arc<dyn Event + Send + Sync> = Arc::new(MockSink {
-                events: events_captured.clone(),
+            let mock = MockOutputs::with_prep(test_spec());
+            let events_captured = mock.payloads.clone();
+            let sink = Arc::new(SessionReplayOutputs {
+                session_replay: Arc::new(mock),
             });
             let mut recording = create_test_recording();
             recording.properties.snapshot_host = stamp.clone();
@@ -814,7 +840,9 @@ mod tests {
                 .unwrap();
 
             let captured = events_captured.lock().unwrap();
-            let data: Value = serde_json::from_str(&captured[0].event.data).unwrap();
+            let event: common_types::CapturedEvent =
+                serde_json::from_slice(&captured[0].payload).unwrap();
+            let data: Value = serde_json::from_str(&event.data).unwrap();
             assert_eq!(
                 data["properties"].get("$snapshot_host"),
                 expected.map(|h| json!(h)).as_ref(),
@@ -825,9 +853,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_process_replay_events_filtered_restriction() {
-        let events_captured = Arc::new(Mutex::new(Vec::new()));
-        let sink: Arc<dyn Event + Send + Sync> = Arc::new(MockSink {
-            events: events_captured.clone(),
+        let mock = MockOutputs::with_prep(test_spec());
+        let events_captured = mock.payloads.clone();
+        let sink = Arc::new(SessionReplayOutputs {
+            session_replay: Arc::new(mock),
         });
 
         let service = EventRestrictionService::new(
@@ -890,9 +919,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_replay_overflow_stamp_none_when_limiter_absent() {
-        let events_captured = Arc::new(Mutex::new(Vec::new()));
-        let sink: Arc<dyn Event + Send + Sync> = Arc::new(MockSink {
-            events: events_captured.clone(),
+        let mock = MockOutputs::with_prep(test_spec());
+        let events_captured = mock.payloads.clone();
+        let sink = Arc::new(SessionReplayOutputs {
+            session_replay: Arc::new(mock),
         });
 
         let recording = create_test_recording();
@@ -903,14 +933,18 @@ mod tests {
 
         let captured = events_captured.lock().unwrap();
         assert_eq!(captured.len(), 1);
-        assert_eq!(captured[0].metadata.overflow_reason, None);
+        assert_eq!(
+            captured[0].address,
+            Address::SessionReplay(SessionReplayLane::Main)
+        );
     }
 
     #[tokio::test]
     async fn test_replay_overflow_stamp_replay_limited_for_matching_session() {
-        let events_captured = Arc::new(Mutex::new(Vec::new()));
-        let sink: Arc<dyn Event + Send + Sync> = Arc::new(MockSink {
-            events: events_captured.clone(),
+        let mock = MockOutputs::with_prep(test_spec());
+        let events_captured = mock.payloads.clone();
+        let sink = Arc::new(SessionReplayOutputs {
+            session_replay: Arc::new(mock),
         });
 
         let limiter = build_replay_limiter(vec!["test-session-123".to_string()]).await;
@@ -924,16 +958,18 @@ mod tests {
         let captured = events_captured.lock().unwrap();
         assert_eq!(captured.len(), 1);
         assert_eq!(
-            captured[0].metadata.overflow_reason,
-            Some(OverflowReason::ReplayLimited)
+            captured[0].address,
+            Address::SessionReplay(SessionReplayLane::Overflow)
         );
+        assert!(captured[0].key.is_some());
     }
 
     #[tokio::test]
     async fn test_replay_overflow_stamp_none_for_unlimited_session() {
-        let events_captured = Arc::new(Mutex::new(Vec::new()));
-        let sink: Arc<dyn Event + Send + Sync> = Arc::new(MockSink {
-            events: events_captured.clone(),
+        let mock = MockOutputs::with_prep(test_spec());
+        let events_captured = mock.payloads.clone();
+        let sink = Arc::new(SessionReplayOutputs {
+            session_replay: Arc::new(mock),
         });
 
         let limiter = build_replay_limiter(vec!["some-other-session".to_string()]).await;
@@ -946,7 +982,10 @@ mod tests {
 
         let captured = events_captured.lock().unwrap();
         assert_eq!(captured.len(), 1);
-        assert_eq!(captured[0].metadata.overflow_reason, None);
+        assert_eq!(
+            captured[0].address,
+            Address::SessionReplay(SessionReplayLane::Main)
+        );
     }
 
     #[tokio::test]
@@ -954,9 +993,10 @@ mod tests {
         // When event restrictions set force_overflow on a session, the pipeline
         // must leave overflow_reason = None so the sink routes on force_overflow
         // directly (matching the old sink precedence).
-        let events_captured = Arc::new(Mutex::new(Vec::new()));
-        let sink: Arc<dyn Event + Send + Sync> = Arc::new(MockSink {
-            events: events_captured.clone(),
+        let mock = MockOutputs::with_prep(test_spec());
+        let events_captured = mock.payloads.clone();
+        let sink = Arc::new(SessionReplayOutputs {
+            session_replay: Arc::new(mock),
         });
 
         let service = EventRestrictionService::new(
@@ -992,8 +1032,10 @@ mod tests {
 
         let captured = events_captured.lock().unwrap();
         assert_eq!(captured.len(), 1);
-        assert!(captured[0].metadata.force_overflow);
-        assert_eq!(captured[0].metadata.overflow_reason, None);
+        assert_eq!(
+            captured[0].address,
+            Address::SessionReplay(SessionReplayLane::Overflow)
+        );
     }
 
     #[tokio::test]
@@ -1002,9 +1044,10 @@ mod tests {
         // single ProcessedEvent keyed on session_id, so overflow applies
         // uniformly to the batch. This guards against a regression where a
         // per-item check might diverge from batch-level routing.
-        let events_captured = Arc::new(Mutex::new(Vec::new()));
-        let sink: Arc<dyn Event + Send + Sync> = Arc::new(MockSink {
-            events: events_captured.clone(),
+        let mock = MockOutputs::with_prep(test_spec());
+        let events_captured = mock.payloads.clone();
+        let sink = Arc::new(SessionReplayOutputs {
+            session_replay: Arc::new(mock),
         });
 
         let limiter = build_replay_limiter(vec!["test-session-123".to_string()]).await;
@@ -1021,9 +1064,10 @@ mod tests {
             "batch of snapshots must collapse to a single CapturedEvent"
         );
         assert_eq!(
-            captured[0].metadata.overflow_reason,
-            Some(OverflowReason::ReplayLimited)
+            captured[0].address,
+            Address::SessionReplay(SessionReplayLane::Overflow)
         );
+        assert!(captured[0].key.is_some());
     }
 
     // ============ replay overflow histogram tests ============
@@ -1067,9 +1111,9 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn test_replay_overflow_histogram_recorded_when_limited() {
         let (histograms, _) = run_with_metric_capture(|| async {
-            let events_captured = Arc::new(Mutex::new(Vec::new()));
-            let sink: Arc<dyn Event + Send + Sync> = Arc::new(MockSink {
-                events: events_captured,
+            let mock = MockOutputs::with_prep(test_spec());
+            let sink = Arc::new(SessionReplayOutputs {
+                session_replay: Arc::new(mock),
             });
             let limiter = build_replay_limiter(vec!["test-session-123".to_string()]).await;
             let recording = create_test_recording();
@@ -1091,9 +1135,9 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn test_replay_overflow_histogram_recorded_when_not_limited() {
         let (histograms, _) = run_with_metric_capture(|| async {
-            let events_captured = Arc::new(Mutex::new(Vec::new()));
-            let sink: Arc<dyn Event + Send + Sync> = Arc::new(MockSink {
-                events: events_captured,
+            let mock = MockOutputs::with_prep(test_spec());
+            let sink = Arc::new(SessionReplayOutputs {
+                session_replay: Arc::new(mock),
             });
             // Session NOT in the limited set -> limiter returns false, but
             // the histogram must still record the call duration.
@@ -1117,9 +1161,9 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn test_replay_overflow_histogram_not_recorded_on_force_overflow() {
         let (histograms, _) = run_with_metric_capture(|| async {
-            let events_captured = Arc::new(Mutex::new(Vec::new()));
-            let sink: Arc<dyn Event + Send + Sync> = Arc::new(MockSink {
-                events: events_captured,
+            let mock = MockOutputs::with_prep(test_spec());
+            let sink = Arc::new(SessionReplayOutputs {
+                session_replay: Arc::new(mock),
             });
 
             // force_overflow short-circuits the limiter branch; the pipeline
@@ -1166,9 +1210,9 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn test_replay_overflow_histogram_not_recorded_when_limiter_absent() {
         let (histograms, _) = run_with_metric_capture(|| async {
-            let events_captured = Arc::new(Mutex::new(Vec::new()));
-            let sink: Arc<dyn Event + Send + Sync> = Arc::new(MockSink {
-                events: events_captured,
+            let mock = MockOutputs::with_prep(test_spec());
+            let sink = Arc::new(SessionReplayOutputs {
+                session_replay: Arc::new(mock),
             });
             let recording = create_test_recording();
             let context = create_test_context();
@@ -1192,16 +1236,18 @@ mod tests {
     // metadata and produces to `replay_overflow_topic` with the session_id
     // as partition key.
 
-    use crate::sinks::kafka::{test_topics, KafkaSinkBase};
+    use crate::outputs::kafka::KafkaOutputsBase;
     use crate::sinks::producer::MockKafkaProducer;
 
     #[tokio::test]
     async fn e2e_replay_limited_pipeline_to_sink_routes_to_replay_overflow_with_session_key() {
         let producer = MockKafkaProducer::new();
-        let sink: Arc<dyn Event + Send + Sync> = Arc::new(KafkaSinkBase::with_producer(
-            producer.clone(),
-            test_topics(),
-        ));
+        let sink = Arc::new(SessionReplayOutputs {
+            session_replay: Arc::new(KafkaOutputsBase::with_producer(
+                producer.clone(),
+                test_topics(),
+            )),
+        });
 
         let limiter = build_replay_limiter(vec!["test-session-123".to_string()]).await;
         let recording = create_test_recording(); // session_id = "test-session-123"
@@ -1214,8 +1260,8 @@ mod tests {
         let records = producer.get_records();
         assert_eq!(records.len(), 1);
         assert_eq!(
-            records[0].topic, "replay_overflow",
-            "ReplayLimited must route to replay_overflow topic"
+            records[0].topic, "session_replay_overflow",
+            "ReplayLimited must route to session_replay_overflow topic"
         );
         assert_eq!(
             records[0].key.as_deref(),
