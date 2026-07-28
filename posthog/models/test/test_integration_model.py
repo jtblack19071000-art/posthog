@@ -1847,6 +1847,78 @@ class TestGitHubIntegrationModel(BaseTest):
         assert result["success"] is True
         assert mock_post.call_args.args[0] == "https://api.github.com/repos/PostHog/posthog/issues/42/comments"
 
+    def test_request_pull_request_reviewers_posts_to_requested_reviewers_endpoint(self):
+        # Wiring guard for the endpoint path and body shape — both are easy to get subtly wrong.
+        integration = self.create_integration(
+            config={"account": {"name": "PostHog"}}, sensitive_config={"access_token": "ACCESS_TOKEN"}
+        )
+        github = GitHubIntegration(integration)
+        with patch.object(github, "_installation_authenticated_post", return_value=MagicMock(status_code=201)) as m:
+            result = github.request_pull_request_reviewers("PostHog/posthog", 42, ["octocat", "hubber"])
+        assert result == {"success": True, "requested": ["octocat", "hubber"], "rejected": []}
+        assert m.call_args.args[0] == "https://api.github.com/repos/PostHog/posthog/pulls/42/requested_reviewers"
+        assert m.call_args.kwargs["json_body"] == {"reviewers": ["octocat", "hubber"]}
+
+    def test_request_pull_request_reviewers_fans_out_on_422_keeping_valid_logins(self):
+        # One unrequestable login (e.g. a non-collaborator) makes GitHub 422 the whole batch and add
+        # no one; the fan-out must salvage the logins it can and drop only the rejected one.
+        integration = self.create_integration(
+            config={"account": {"name": "PostHog"}}, sensitive_config={"access_token": "ACCESS_TOKEN"}
+        )
+        github = GitHubIntegration(integration)
+        responses = [
+            MagicMock(status_code=422, text="Reviews may only be requested from collaborators"),  # batch
+            MagicMock(status_code=201),  # octocat alone
+            MagicMock(status_code=422, text="not a collaborator"),  # stranger alone
+        ]
+        with patch.object(github, "_installation_authenticated_post", side_effect=responses):
+            result = github.request_pull_request_reviewers("PostHog/posthog", 42, ["octocat", "stranger"])
+        assert result == {"success": True, "requested": ["octocat"], "rejected": ["stranger"]}
+
+    def test_request_pull_request_reviewers_no_logins_is_a_noop(self):
+        integration = self.create_integration(sensitive_config={"access_token": "ACCESS_TOKEN"})
+        github = GitHubIntegration(integration)
+        with patch.object(github, "_installation_authenticated_post") as m:
+            result = github.request_pull_request_reviewers("PostHog/posthog", 42, ["", "  "])
+        assert result == {"success": True, "requested": [], "rejected": []}
+        m.assert_not_called()
+
+    def test_get_pull_request_lowercases_requested_reviewer_logins(self):
+        # The reviewer sync diffs against this list, so a case mismatch would re-request everyone.
+        integration = self.create_integration(
+            config={"account": {"name": "PostHog"}}, sensitive_config={"access_token": "ACCESS_TOKEN"}
+        )
+        github = GitHubIntegration(integration)
+        mock_response = MagicMock(status_code=200)
+        mock_response.json.return_value = {
+            "number": 42,
+            "state": "open",
+            "requested_reviewers": [{"login": "Octocat"}, {"login": "hubber"}],
+        }
+        with patch.object(github, "_installation_authenticated_get", return_value=mock_response):
+            result = github.get_pull_request("PostHog/posthog", 42)
+        assert result["success"] is True
+        assert result["requested_reviewers"] == ["octocat", "hubber"]
+
+    def test_remove_pull_request_reviewers_deletes_from_requested_reviewers_endpoint(self):
+        integration = self.create_integration(
+            config={"account": {"name": "PostHog"}}, sensitive_config={"access_token": "ACCESS_TOKEN"}
+        )
+        github = GitHubIntegration(integration)
+        with patch.object(github, "_installation_authenticated_delete", return_value=MagicMock(status_code=200)) as m:
+            result = github.remove_pull_request_reviewers("PostHog/posthog", 42, ["stranger"])
+        assert result == {"success": True, "removed": ["stranger"]}
+        assert m.call_args.args[0] == "https://api.github.com/repos/PostHog/posthog/pulls/42/requested_reviewers"
+        assert m.call_args.kwargs["json_body"] == {"reviewers": ["stranger"]}
+
+    def test_remove_pull_request_reviewers_no_logins_is_a_noop(self):
+        integration = self.create_integration(sensitive_config={"access_token": "ACCESS_TOKEN"})
+        github = GitHubIntegration(integration)
+        with patch.object(github, "_installation_authenticated_delete") as m:
+            result = github.remove_pull_request_reviewers("PostHog/posthog", 42, [])
+        assert result == {"success": True, "removed": []}
+        m.assert_not_called()
+
     @parameterized.expand(
         [
             (

@@ -8,7 +8,10 @@ import structlog
 from posthog.models.github_integration_base import GitHubIntegrationBase
 from posthog.models.integration import GitHubIntegration
 
-from products.signals.backend.models import SignalReport
+from products.signals.backend.models import SignalReport, SignalReportArtefact
+from products.signals.backend.report_generation.resolve_reviewers import (
+    normalized_github_logins_from_suggested_reviewer_artefacts,
+)
 from products.signals.backend.task_run_artefacts import SIGNALS_PRODUCT, TASK_RUN_TYPE_IMPLEMENTATION
 from products.tasks.backend.facade import api as tasks_facade
 
@@ -162,4 +165,110 @@ def close_implementation_pr_for_report(
         return True
     except Exception:
         logger.exception("close_implementation_pr_unexpected_error", report_id=str(report_id))
+        return False
+
+
+def _report_reviewer_login_sets(team_id: int, report_id: str) -> tuple[frozenset[str], frozenset[str]]:
+    """``(current reviewers, every login ever suggested for this report)``.
+
+    Current is the latest `suggested_reviewers` artefact. The historical union is what lets us
+    retract a review request we once set but the report has since dropped, without disturbing a
+    reviewer a human added straight on GitHub — that login never appears in our artefacts.
+    """
+    artefacts = list(
+        SignalReportArtefact.objects.filter(
+            team_id=team_id,
+            report_id=report_id,
+            type=SignalReportArtefact.ArtefactType.SUGGESTED_REVIEWERS,
+        ).order_by("-created_at")
+    )
+    if not artefacts:
+        return frozenset(), frozenset()
+    # `ever_managed` is lossy where a row was edited in place (`update_content` overwrites content),
+    # so a login that only existed in a since-edited-away version isn't retracted — acceptable, since
+    # the common reviewer-edit path appends a new row rather than editing, preserving history.
+    desired = normalized_github_logins_from_suggested_reviewer_artefacts([artefacts[0]])
+    ever_managed = desired | normalized_github_logins_from_suggested_reviewer_artefacts(artefacts[1:])
+    return desired, ever_managed
+
+
+def sync_reviewers_to_github_for_report(team_id: int, report_id: str) -> bool:
+    """Best-effort: reconcile the report's reviewers with its open implementation PR's review requests.
+
+    Run whenever a report's reviewers change and when its PR is first opened, so the GitHub PR's
+    requested reviewers track the reviewers shown on the report — reports were surfacing reviewers
+    that were never requested on the PR, so nobody got pinged.
+
+    Reconciles both directions against the PR's current requests: it requests reviewers the report
+    now names, and cancels pending requests for reviewers the report has dropped. Removal is scoped
+    to logins we ourselves ever suggested, so a reviewer a human added on GitHub is left intact.
+    Only logins we actually have (the `github_login` on each reviewer entry) are sent, and GitHub
+    silently drops any it can't resolve to a collaborator — "to the extent we know the profile".
+    Acts only on an open PR: a merged or closed PR is left alone. Idempotent, so re-running is a
+    no-op. Returns True when a request was added or removed. Never raises: it hangs off a report
+    write and must never fail it.
+    """
+    try:
+        pr = fetch_implementation_pr_state_for_reports([str(report_id)]).get(str(report_id))
+        if pr is None or pr.merged:
+            return False
+
+        desired, ever_managed = _report_reviewer_login_sets(team_id, str(report_id))
+        if not ever_managed:  # the report has never named a reviewer — nothing to add or retract
+            return False
+
+        parsed = GitHubIntegrationBase.parse_pull_request_url(pr.url)
+        if parsed is None:
+            logger.warning("sync_reviewers_unparseable_url", report_id=str(report_id), pr_url=pr.url)
+            return False
+        owner, repo, pr_number = parsed
+        repository = f"{owner}/{repo}"
+
+        github = GitHubIntegration.first_for_team_repository(team_id, repository)
+        if github is None:
+            logger.info("sync_reviewers_no_integration", report_id=str(report_id), repository=repository)
+            return False
+
+        # The facade's merge flag comes from the webhook and can lag; confirm the PR is open before
+        # touching review requests, so a PR closed without merging is left alone. The same call also
+        # carries the PR's current pending reviewers, so no second GET is needed to diff against them.
+        pr_status = github.get_pull_request(repository, pr_number)
+        if not pr_status.get("success") or pr_status.get("state") != "open" or pr_status.get("merged"):
+            return False
+
+        # Case-insensitive diffs: our logins are already lowercased, and get_pull_request lowercases too.
+        already_logins = set(pr_status.get("requested_reviewers") or [])
+        missing = sorted(desired - already_logins)
+        # Retract only reviewers we set that the report has since dropped, never a manual addition.
+        stale = sorted((already_logins & ever_managed) - desired)
+        if not missing and not stale:
+            return True
+
+        acted = False
+        if missing:
+            outcome = github.request_pull_request_reviewers(repository, pr_number, missing)
+            if outcome.get("success"):
+                acted = True
+            logger.info(
+                "sync_reviewers_requested",
+                report_id=str(report_id),
+                pr_url=pr.url,
+                requested=outcome.get("requested"),
+                rejected=outcome.get("rejected"),
+                error=outcome.get("error"),
+            )
+        if stale:
+            outcome = github.remove_pull_request_reviewers(repository, pr_number, stale)
+            if outcome.get("success"):
+                acted = True
+            logger.info(
+                "sync_reviewers_removed",
+                report_id=str(report_id),
+                pr_url=pr.url,
+                removed=outcome.get("removed"),
+                error=outcome.get("error"),
+            )
+        return acted
+    except Exception:
+        logger.exception("sync_reviewers_unexpected_error", report_id=str(report_id))
         return False
