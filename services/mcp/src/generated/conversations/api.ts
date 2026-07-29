@@ -68,7 +68,9 @@ export const ConversationsTicketsListQueryParams = /* @__PURE__ */ zod.object({
     order_by: zod
         .string()
         .optional()
-        .describe('Sort order. Prefix with `-` for descending. Defaults to `-updated_at`.'),
+        .describe(
+            "Sort order. Prefix with `-` for descending. Defaults to `-updated_at`. `response_target` ranks by the team's response-target tag groups (configurable via conversations_settings.response_target_groups) with SLA tiebreak, and adds a `response_target_counts` object (per-group-rank totals over the filtered result set) to the response."
+        ),
     priority: zod
         .string()
         .optional()

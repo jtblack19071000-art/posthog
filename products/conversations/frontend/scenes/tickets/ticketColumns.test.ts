@@ -1,3 +1,6 @@
+import { LemonTableColumn } from '@posthog/lemon-ui'
+
+import { Ticket } from '../../types'
 import { TICKET_COLUMN_ORDER, TicketColumnKey, buildTicketColumns } from './ticketColumns'
 
 const keysOf = (visible: TicketColumnKey[], context: { aiEnabled: boolean; embedded: boolean }): string[] =>
@@ -22,8 +25,25 @@ describe('buildTicketColumns', () => {
         expect(keysOf(all, ctx)).not.toContain(key)
     })
 
+    it('offers the response target column to everyone', () => {
+        expect(keysOf(all, context)).toContain('response_target')
+        expect(keysOf(all, { aiEnabled: false, embedded: true })).toContain('response_target')
+    })
+
     it('renders in canonical order regardless of selection order', () => {
         const shuffled: TicketColumnKey[] = ['updated_at', 'status', 'ticket_number', 'tags']
         expect(keysOf(shuffled, context)).toEqual(['ticket_number', 'status', 'tags', 'updated_at'])
+    })
+
+    it('labels the response target cell against the configured ladder', () => {
+        const groups = [
+            { label: 'VIPs', tags: ['vip'] },
+            { label: 'Everyone else', tags: ['plan_free'] },
+        ]
+        const column = buildTicketColumns(['response_target'], { ...context, responseTargetGroups: groups }).find(
+            (c): c is LemonTableColumn<Ticket, keyof Ticket | undefined> => 'key' in c && c.key === 'response_target'
+        )
+        const cell = column!.render!(undefined, { tags: ['plan_free'] } as unknown as Ticket, 0, 1)
+        expect(JSON.stringify(cell)).toContain('Everyone else')
     })
 })

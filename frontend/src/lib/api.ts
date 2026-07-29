@@ -7106,7 +7106,10 @@ const api = {
                 limit?: number
                 offset?: number
             } = {}
-        ): Promise<CountedPaginatedResponse<any>> {
+            // response_target_counts: per-group totals over the filtered result
+            // set, present only on `order_by=response_target`/`-response_target`
+            // responses.
+        ): Promise<CountedPaginatedResponse<any> & { response_target_counts?: Record<string, number> }> {
             return await new ApiRequest().conversationsTickets().withQueryString(params).get()
         },
 

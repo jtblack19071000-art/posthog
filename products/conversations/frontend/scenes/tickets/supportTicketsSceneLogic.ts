@@ -212,8 +212,11 @@ export interface supportTicketsSceneLogicValues {
     dateTo: string | null
     editableSelectedTicketIds: string[]
     hasActiveFilters: boolean
+    loadedOrderBy: string | null
+    loadedPage: number | null
     orderBy: string
     priorityFilter: TicketPriority[]
+    responseTargetCounts: Record<string, number> | null
     searchQuery: string
     selectedTicketIds: string[]
     selectedTickets: Ticket[]
@@ -296,8 +299,17 @@ export interface supportTicketsSceneLogicActions {
         dateFrom: string | null
         dateTo: string | null
     }
+    setLoadedOrderBy: (orderBy: string) => {
+        orderBy: string
+    }
+    setLoadedPage: (page: number) => {
+        page: number
+    }
     setPriorityFilter: (priorities: TicketPriority[]) => {
         priorities: TicketPriority[]
+    }
+    setResponseTargetCounts: (counts: Record<string, number> | null) => {
+        counts: Record<string, number> | null
     }
     setSearchQuery: (query: string) => {
         query: string
@@ -401,6 +413,9 @@ export const supportTicketsSceneLogic = kea<supportTicketsSceneLogicType>([
         loadTickets: true,
         setTickets: (tickets: Ticket[]) => ({ tickets }),
         setTotalCount: (count: number) => ({ count }),
+        setResponseTargetCounts: (counts: Record<string, number> | null) => ({ counts }),
+        setLoadedOrderBy: (orderBy: string) => ({ orderBy }),
+        setLoadedPage: (page: number) => ({ page }),
         setTicketsLoading: (loading: boolean) => ({ loading }),
         applyViewFilters: (filters: TicketViewFilters) => ({ filters }),
         applyUrlFilters: (filters: TicketViewFilters) => ({ filters }),
@@ -435,6 +450,37 @@ export const supportTicketsSceneLogic = kea<supportTicketsSceneLogicType>([
             1,
             {
                 setCurrentPage: (_, { page }) => page,
+            },
+        ],
+        // Per-group ticket counts over the whole filtered result set (not
+        // just the page), keyed by response-target rank. Present only on
+        // response-target-ordered responses; the section headers read it.
+        responseTargetCounts: [
+            null as Record<string, number> | null,
+            {
+                setResponseTargetCounts: (_, { counts }) => counts,
+            },
+        ],
+        // The order_by the CURRENT tickets array was fetched with — updated in
+        // lockstep with setTickets, so it describes the loaded data rather
+        // than the requested sort. The response-target grouped view only
+        // engages once this says the rows really are response-target-ordered,
+        // keeping the list flat while a sort change is in flight instead of
+        // grouping the previous sort's rows.
+        loadedOrderBy: [
+            null as string | null,
+            {
+                setLoadedOrderBy: (_, { orderBy }) => orderBy,
+            },
+        ],
+        // The page the CURRENT tickets array belongs to — like loadedOrderBy,
+        // it describes the loaded data rather than the requested page, so the
+        // grouped view's first/last-page reasoning matches the rows actually
+        // rendered while a page change is in flight.
+        loadedPage: [
+            null as number | null,
+            {
+                setLoadedPage: (_, { page }) => page,
             },
         ],
         totalCount: [
@@ -755,10 +801,14 @@ export const supportTicketsSceneLogic = kea<supportTicketsSceneLogicType>([
                 breakpoint()
                 actions.setTickets(response.results || [])
                 actions.setTotalCount(response.count ?? response.results?.length ?? 0)
+                actions.setResponseTargetCounts(response.response_target_counts ?? null)
+                actions.setLoadedOrderBy(params.order_by as string)
+                actions.setLoadedPage(Math.floor((params.offset as number) / SUPPORT_TICKETS_PAGE_SIZE) + 1)
             } catch (error: any) {
                 if (isBreakpoint(error)) {
                     throw error
                 }
+
                 lemonToast.error('Failed to load tickets')
                 actions.setTicketsLoading(false)
             }

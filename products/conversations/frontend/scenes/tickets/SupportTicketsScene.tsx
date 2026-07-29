@@ -49,6 +49,13 @@ import {
     statusMultiselectOptions,
     statusOptionsWithoutAll,
 } from '../../types'
+import {
+    buildResponseTargetGroupedRows,
+    isResponseTargetHeaderRow,
+    TicketListRow,
+    withResponseTargetHeaderRows,
+} from './responseTargetGroupedRows'
+import { teamResponseTargetGroups } from './responseTargets'
 import { SUPPORT_TICKETS_PAGE_SIZE, supportTicketsSceneLogic } from './supportTicketsSceneLogic'
 import { buildTicketColumns } from './ticketColumns'
 import { TicketColumnsDropdown } from './TicketColumnsDropdown'
@@ -118,6 +125,9 @@ export function SupportTicketsTable({ embedded = false }: SupportTicketsTablePro
         ticketsLoading,
         currentPage,
         totalCount,
+        responseTargetCounts,
+        loadedOrderBy,
+        loadedPage,
         sorting,
         selectedTicketIds,
         searchQuery,
@@ -129,6 +139,7 @@ export function SupportTicketsTable({ embedded = false }: SupportTicketsTablePro
     const { searchParams } = useValues(router)
     const { currentTeam } = useValues(teamLogic)
     const aiEnabled = !!currentTeam?.conversations_settings?.ai_suggestions_enabled
+    const responseTargetGroups = teamResponseTargetGroups(currentTeam)
 
     const getKey = useMemo(() => (t: Ticket) => t.id, [])
     const bulk = useBulkSelection<Ticket, string>({ pageRecords: tickets, getKey })
@@ -163,7 +174,49 @@ export function SupportTicketsTable({ embedded = false }: SupportTicketsTablePro
         }
     }, [selectedTicketIds, selectedKeys, clearSelection])
 
-    const columns = useMemo<LemonTableColumns<Ticket>>(() => {
+    // Sorting by Response target IS the grouped view: the server returns the
+    // page ordered by group rank, so tier boundaries are contiguous and we
+    // interleave full-width group headers at each change (see
+    // responseTargetGroupedRows). Gate and direction both come from
+    // loadedOrderBy — the order_by the CURRENT tickets were fetched with —
+    // not from `sorting`, which flips the moment the user clicks while
+    // `tickets` still holds the previous sort's rows. Grouping engages (and
+    // orients its ladder) only once the loaded data really is
+    // response-target-ordered, so the in-flight beat renders flat instead of
+    // grouping stale rows.
+    const responseTargetDesc = loadedOrderBy === '-response_target'
+    const responseTargetGrouped =
+        sorting?.columnKey === 'response_target' && (loadedOrderBy === 'response_target' || responseTargetDesc)
+    const rows = useMemo<TicketListRow[]>(
+        () =>
+            responseTargetGrouped
+                ? buildResponseTargetGroupedRows(tickets, {
+                      groups: responseTargetGroups,
+                      desc: responseTargetDesc,
+                      // Page bounds come from loadedPage — the page the rendered
+                      // tickets belong to — not the live currentPage, which leads
+                      // during an in-flight page change and would let the trailing
+                      // "zero tickets match" headers fire against stale rows.
+                      isFirstPage: loadedPage === 1,
+                      isLastPage: loadedPage !== null && loadedPage * SUPPORT_TICKETS_PAGE_SIZE >= totalCount,
+                      counts: responseTargetCounts,
+                  })
+                : tickets,
+        [
+            responseTargetGrouped,
+            responseTargetDesc,
+            responseTargetGroups,
+            tickets,
+            loadedPage,
+            totalCount,
+            responseTargetCounts,
+        ]
+    )
+    // Shift-click ranges index into `tickets` (useBulkSelection's pageRecords),
+    // not the rendered rows — header rows would offset the table's recordIndex.
+    const ticketIndexById = useMemo(() => new Map(tickets.map((t, index) => [t.id, index])), [tickets])
+
+    const columns = useMemo<LemonTableColumns<TicketListRow>>(() => {
         const checkboxCol: LemonTableColumns<Ticket>[number] = {
             key: '__select__' as any,
             width: 32,
@@ -178,17 +231,30 @@ export function SupportTicketsTable({ embedded = false }: SupportTicketsTablePro
                 <LemonCheckbox
                     checked={selectedKeysSet.has(ticket.id)}
                     onChange={(_value, event) =>
-                        toggleRow(ticket.id, recordIndex, (event.nativeEvent as MouseEvent).shiftKey ?? false)
+                        toggleRow(
+                            ticket.id,
+                            ticketIndexById.get(ticket.id) ?? recordIndex,
+                            (event.nativeEvent as MouseEvent).shiftKey ?? false
+                        )
                     }
                     stopPropagation
                 />
             ),
         }
-        return [checkboxCol, ...buildTicketColumns(visibleColumns, { aiEnabled, embedded })]
+        const ticketColumns = [
+            checkboxCol,
+            ...buildTicketColumns(visibleColumns, { aiEnabled, embedded, responseTargetGroups }),
+        ]
+        return responseTargetGrouped
+            ? withResponseTargetHeaderRows(ticketColumns)
+            : (ticketColumns as unknown as LemonTableColumns<TicketListRow>)
     }, [
         visibleColumns,
         embedded,
         aiEnabled,
+        responseTargetGroups,
+        responseTargetGrouped,
+        ticketIndexById,
         isSomeOnPageSelected,
         isAllOnPageSelected,
         toggleAllOnPage,
@@ -209,9 +275,11 @@ export function SupportTicketsTable({ embedded = false }: SupportTicketsTablePro
         )
 
     return (
-        <LemonTable<Ticket>
-            dataSource={tickets}
-            rowKey="id"
+        <LemonTable<TicketListRow>
+            dataSource={rows}
+            rowKey={(row) =>
+                isResponseTargetHeaderRow(row) ? `response-target-header:${row.responseTargetHeader}` : row.id
+            }
             emptyState={emptyState}
             loading={ticketsLoading}
             // Keep rows clickable while a background refresh is in flight; the loading overlay
@@ -233,6 +301,9 @@ export function SupportTicketsTable({ embedded = false }: SupportTicketsTablePro
                         : undefined,
             }}
             onRow={(ticket) => {
+                if (isResponseTargetHeaderRow(ticket)) {
+                    return {}
+                }
                 // Carry the active filters / saved view (the list's query string) onto the
                 // ticket URL so the ticket's back arrow can return to this exact view. Skip it
                 // when embedded (e.g. the person side panel), where the host page's query
@@ -260,10 +331,12 @@ export function SupportTicketsTable({ embedded = false }: SupportTicketsTablePro
                     },
                 }
             }}
-            rowClassName={(ticket) =>
-                clsx({
-                    'bg-primary-alt-highlight': ticket.unread_team_count > 0,
-                })
+            rowClassName={(row) =>
+                clsx(
+                    isResponseTargetHeaderRow(row)
+                        ? 'bg-surface-secondary'
+                        : { 'bg-primary-alt-highlight': row.unread_team_count > 0 }
+                )
             }
             columns={columns}
         />

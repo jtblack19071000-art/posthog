@@ -20,6 +20,7 @@ import {
     aiTriageResultTagType,
     aiTriageTicketTypeLabel,
 } from '../../types'
+import { DEFAULT_RESPONSE_TARGET_GROUPS, ResponseTargetGroup, responseTargetLabel } from './responseTargets'
 
 export type TicketColumnKey =
     | 'ticket_number'
@@ -28,6 +29,7 @@ export type TicketColumnKey =
     | 'status'
     | 'ai_triage'
     | 'priority'
+    | 'response_target'
     | 'sla_due_at'
     | 'assignee'
     | 'channel'
@@ -45,6 +47,20 @@ interface TicketColumnDefinition {
     mandatory?: boolean
     column: LemonTableColumns<Ticket>[number]
 }
+
+const responseTargetRender =
+    (groups: ResponseTargetGroup[]) =>
+    (_: unknown, ticket: Ticket): JSX.Element => {
+        const label = responseTargetLabel(ticket.tags, groups)
+        return (
+            // Cap the cell at about the header's width ("Response target" +
+            // sort arrow) so a long group label can't blow the column out;
+            // the title attribute shows the full label on hover.
+            <span className="text-xs block max-w-36 truncate" title={label}>
+                {label}
+            </span>
+        )
+    }
 
 const TICKET_COLUMNS: Record<TicketColumnKey, TicketColumnDefinition> = {
     ticket_number: {
@@ -209,6 +225,15 @@ const TICKET_COLUMNS: Record<TicketColumnKey, TicketColumnDefinition> = {
                 ),
         },
     },
+    response_target: {
+        label: 'Response target',
+        column: {
+            title: 'Response target',
+            key: 'response_target',
+            sorter: true,
+            render: responseTargetRender(DEFAULT_RESPONSE_TARGET_GROUPS),
+        },
+    },
     sla_due_at: {
         label: 'SLA',
         column: {
@@ -307,6 +332,7 @@ export const TICKET_COLUMN_ORDER: TicketColumnKey[] = [
     'status',
     'ai_triage',
     'priority',
+    'response_target',
     'sla_due_at',
     'assignee',
     'channel',
@@ -328,6 +354,9 @@ export function isTicketColumnMandatory(key: TicketColumnKey): boolean {
 interface TicketColumnContext {
     aiEnabled: boolean
     embedded: boolean
+    /** The team's response-target ladder (teamResponseTargetGroups); the
+     *  built-in default when omitted. */
+    responseTargetGroups?: ResponseTargetGroup[]
 }
 
 /** The columns a user can actually choose between, given the current context. */
@@ -349,7 +378,16 @@ export function buildTicketColumns(
     context: TicketColumnContext
 ): LemonTableColumns<Ticket> {
     const visible = new Set(visibleColumns)
+    const { responseTargetGroups } = context
     return offerableTicketColumns(context)
         .filter((key) => visible.has(key) || isTicketColumnMandatory(key))
-        .map((key) => TICKET_COLUMNS[key].column)
+        .map((key) => {
+            const column = TICKET_COLUMNS[key].column
+            // The response-target cell labels tickets against the team's
+            // configured ladder rather than the static default.
+            if (key === 'response_target' && responseTargetGroups) {
+                return { ...column, render: responseTargetRender(responseTargetGroups) }
+            }
+            return column
+        })
 }
