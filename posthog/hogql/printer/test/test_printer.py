@@ -7160,17 +7160,45 @@ class TestPostgresPrinter(BaseTest):
 
     @parameterized.expand(
         [
-            ("date_trunc('second', timestamp)", "date_trunc(%(hogql_val_0)s, events.timestamp)"),
-            ("date_trunc('minute', timestamp)", "date_trunc(%(hogql_val_0)s, events.timestamp)"),
-            ("date_trunc('hour', timestamp)", "date_trunc(%(hogql_val_0)s, events.timestamp)"),
-            ("date_trunc('day', timestamp)", "date_trunc(%(hogql_val_0)s, events.timestamp)"),
-            ("date_trunc('week', timestamp)", "date_trunc(%(hogql_val_0)s, events.timestamp)"),
-            ("date_trunc('month', timestamp)", "date_trunc(%(hogql_val_0)s, events.timestamp)"),
-            ("date_trunc('quarter', timestamp)", "date_trunc(%(hogql_val_0)s, events.timestamp)"),
-            ("date_trunc('year', timestamp)", "date_trunc(%(hogql_val_0)s, events.timestamp)"),
+            ("date_trunc('second', timestamp)", "date_trunc('second', events.timestamp)"),
+            ("date_trunc('minute', timestamp)", "date_trunc('minute', events.timestamp)"),
+            ("date_trunc('hour', timestamp)", "date_trunc('hour', events.timestamp)"),
+            ("date_trunc('day', timestamp)", "date_trunc('day', events.timestamp)"),
+            ("date_trunc('week', timestamp)", "date_trunc('week', events.timestamp)"),
+            ("date_trunc('month', timestamp)", "date_trunc('month', events.timestamp)"),
+            ("date_trunc('quarter', timestamp)", "date_trunc('quarter', events.timestamp)"),
+            ("date_trunc('year', timestamp)", "date_trunc('year', events.timestamp)"),
+            # The camelCase spelling is the same HogQL function and must render identically.
+            ("dateTrunc('day', timestamp)", "date_trunc('day', events.timestamp)"),
+            ("dateTrunc('MONTH', timestamp)", "date_trunc('month', events.timestamp)"),
         ]
     )
-    def test_date_trunc_passthrough_in_postgres(self, expr: str, expected: str):
+    def test_date_trunc_renders_with_an_inlined_unit_in_postgres(self, expr: str, expected: str):
+        self.assertEqual(self._expr(expr), expected)
+
+    @parameterized.expand(
+        [
+            # Units Postgres has but _render_start_of() can't express keep reaching Postgres's
+            # own date_trunc, under either spelling.
+            (
+                "native_only_unit",
+                "date_trunc('milliseconds', timestamp)",
+                "date_trunc(%(hogql_val_0)s, events.timestamp)",
+            ),
+            (
+                "native_only_unit_camel_case",
+                "dateTrunc('decade', timestamp)",
+                "date_trunc(%(hogql_val_0)s, events.timestamp)",
+            ),
+            (
+                "timezone_override",
+                "dateTrunc('day', timestamp, 'UTC')",
+                "date_trunc(%(hogql_val_0)s, events.timestamp, %(hogql_val_1)s)",
+            ),
+            ("non_literal_unit", "dateTrunc(event, timestamp)", "date_trunc(events.event, events.timestamp)"),
+        ]
+    )
+    def test_date_trunc_falls_back_to_the_native_function_in_postgres(self, _name: str, expr: str, expected: str):
         self.assertEqual(self._expr(expr), expected)
 
     @parameterized.expand(
@@ -8039,6 +8067,11 @@ class TestMySQLPrinter(BaseTest):
                 "date_trunc('hour', timestamp)",
                 "DATE_ADD(DATE(events.timestamp), INTERVAL HOUR(events.timestamp) HOUR)",
             ),
+            (
+                "date_trunc_camel_case",
+                "dateTrunc('hour', timestamp)",
+                "DATE_ADD(DATE(events.timestamp), INTERVAL HOUR(events.timestamp) HOUR)",
+            ),
             ("to_year", "toYear(timestamp)", "EXTRACT(YEAR FROM events.timestamp)"),
             ("to_unix", "toUnixTimestamp(timestamp)", "UNIX_TIMESTAMP(events.timestamp)"),
             ("add_days", "addDays(timestamp, 7)", "DATE_ADD(events.timestamp, INTERVAL (7) DAY)"),
@@ -8084,6 +8117,12 @@ class TestMySQLPrinter(BaseTest):
     def test_mysql_unsupported_function_raises(self):
         with self.assertRaisesMessage(QueryError, "is not supported in the MySQL dialect"):
             self._expr("arrayJoin([1])")
+
+    def test_mysql_date_trunc_unit_it_cannot_expand_raises(self):
+        # The other dialects fall back to their own date_trunc here; MySQL has none, so a
+        # fallback would emit SQL the server rejects at runtime instead of failing here.
+        with self.assertRaisesMessage(QueryError, "requires a literal unit"):
+            self._expr("dateTrunc('milliseconds', timestamp)")
 
     def test_mysql_percentile_raises(self):
         with self.assertRaisesMessage(QueryError, "not supported in the MySQL dialect"):
@@ -8150,6 +8189,13 @@ SNOWFLAKE_EMIT_CASES: list[tuple[str, str, str]] = [
         "toStartOfFifteenMinutes",
         "toStartOfFifteenMinutes(now())",
         "TIME_SLICE(CURRENT_TIMESTAMP(), 15, 'MINUTE')",
+    ),
+    # dateTrunc has to take the same DAYOFWEEKISO path, not Snowflake's own
+    # DATE_TRUNC('week', ...) — that one shifts with the session's WEEK_START.
+    (
+        "dateTrunc_week",
+        "dateTrunc('week', now())",
+        "DATE_TRUNC('day', DATEADD('day', 1 - DAYOFWEEKISO(CURRENT_TIMESTAMP()), CURRENT_TIMESTAMP()))",
     ),
     # Intervals / arithmetic (DATEADD; no INTERVAL multiplication)
     ("toIntervalDay", "toIntervalDay(7)", "INTERVAL '7 day'"),

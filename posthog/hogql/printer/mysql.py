@@ -13,9 +13,7 @@ from posthog.hogql.printer.mysql_functions import (
     MYSQL_FUNCTION_RENAMES_LOWER,
     MYSQL_PASSTHROUGH_FUNCTIONS,
 )
-from posthog.hogql.printer.postgres import PostgresPrinter
-
-_DATE_TRUNC_UNITS = {"second", "minute", "hour", "day", "week", "month", "quarter", "year"}
+from posthog.hogql.printer.postgres import DATE_TRUNC_UNITS, PostgresPrinter
 
 _TIMESTAMPDIFF_UNITS = {
     "second": "SECOND",
@@ -214,9 +212,6 @@ class MySQLPrinter(PostgresPrinter):
         if node.name == "dateDiff":
             return self._visit_date_diff(node)
 
-        if node.name.lower() == "date_trunc":
-            return self._visit_date_trunc(node)
-
         return super().visit_call(node)
 
     def _constant_string_arg(self, node: ast.Call, index: int, what: str) -> str:
@@ -236,15 +231,18 @@ class MySQLPrinter(PostgresPrinter):
         end = self.visit(node.args[2])
         return f"TIMESTAMPDIFF({ts_unit}, {start}, {end})"
 
-    def _visit_date_trunc(self, node: ast.Call) -> str:
-        if len(node.args) != 2:
-            raise QueryError("date_trunc expects exactly 2 arguments in the MySQL dialect")
-        unit = self._constant_string_arg(node, 0, "unit")
-        if unit not in _DATE_TRUNC_UNITS:
-            raise QueryError(f"Unsupported date_trunc unit '{unit}' in the MySQL dialect")
-        return self._render_start_of(unit, self.visit(node.args[1]))
-
     # --- date truncation ---------------------------------------------------------------
+
+    def _visit_date_trunc_call(self, node: ast.Call) -> str | None:
+        rendered = super()._visit_date_trunc_call(node)
+        if rendered is None:
+            # The Postgres-family dialects fall back to their own date_trunc here. MySQL has
+            # none, so anything _render_start_of can't expand has nowhere left to go.
+            raise QueryError(
+                f"{node.name} requires a literal unit ({', '.join(sorted(DATE_TRUNC_UNITS))}) "
+                f"and no timezone argument in the MySQL dialect"
+            )
+        return rendered
 
     def _render_start_of(self, unit: str, arg: str, week_mode: int = 3) -> str:
         # MySQL has no date_trunc; expand each unit into native date functions.
