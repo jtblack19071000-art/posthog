@@ -73,6 +73,9 @@ export const scene: SceneExport<ErrorTrackingIssueSceneLogicProps> = {
 export function ErrorTrackingIssueScene(): JSX.Element {
     const { issue, issueId, lastSeen, mobileDetailOpen } = useValues(errorTrackingIssueSceneLogic)
     const { updateAssignee, updateStatus, updateName, setMobileDetailOpen } = useActions(errorTrackingIssueSceneLogic)
+    // Keep breakdownFiltersLogic mounted for the whole scene so it outlives miniBreakdownsLogic and its
+    // leaf consumers — otherwise its store path is torn down first and the connected selector throws on teardown.
+    useMountedLogic(breakdownFiltersLogic)
     const { isWindowLessThan } = useWindowSize()
     const isMobile = isWindowLessThan('md')
     const sceneMenuBarEnabled = useFeatureFlag('SCENE_MENU_BAR')
