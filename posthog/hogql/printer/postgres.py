@@ -56,6 +56,9 @@ class PostgresPrinter(BasePrinter):
         if set_operator.endswith(" BY NAME") and not set_operator.startswith("UNION "):
             raise QueryError(f"{set_operator} is not supported in the '{self.DIALECT_NAME}' dialect")
 
+    def _parenthesize_union_member_with_limit(self) -> bool:
+        return True
+
     def _assert_recursive_cte_supported(self) -> None:
         return
 
