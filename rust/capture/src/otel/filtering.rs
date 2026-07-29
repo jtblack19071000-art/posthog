@@ -24,9 +24,18 @@ pub async fn check_quota(
     limiter: &CaptureQuotaLimiter,
     token: &str,
     span_events: &[SpanEvent],
+    gateway_verified: bool,
 ) -> Result<(), QuotaOutcome> {
+    let count = span_events.len();
+
+    if gateway_verified {
+        // Direct AI events remain accepted at the global event limit because
+        // the scoped AI limiter retains them. Verified relays must not be
+        // stricter than the equivalent direct-ingestion path.
+        return Ok(());
+    }
+
     let refs: Vec<&SpanEvent> = span_events.iter().collect();
-    let count = refs.len();
 
     match limiter.check_and_filter(token, refs).await {
         Ok(filtered) if filtered.len() == count => Ok(()),
