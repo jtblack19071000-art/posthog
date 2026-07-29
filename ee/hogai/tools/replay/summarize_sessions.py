@@ -29,7 +29,7 @@ from ee.hogai.session_summaries.constants import (
 from ee.hogai.session_summaries.session.stringify import SingleSessionSummaryStringifier
 from ee.hogai.session_summaries.session_group.patterns import EnrichedSessionGroupSummaryPatternsList
 from ee.hogai.session_summaries.session_group.stringify import SessionGroupSummaryStringifier
-from ee.hogai.session_summaries.session_group.summarize_session_group import find_sessions_timestamps
+from ee.hogai.session_summaries.session_group.summarize_session_group import find_sessions_timestamps_dropping_missing
 from ee.hogai.session_summaries.tracking import (
     capture_session_summary_generated,
     capture_session_summary_started,
@@ -328,6 +328,15 @@ class SummarizeSessionsTool(MaxTool):
         return summaries_str
 
     @staticmethod
+    def _stringify_group_summary(summary: EnrichedSessionGroupSummaryPatternsList) -> str:
+        # An empty report would render as a bare "# Patterns" header, leaving the LLM to improvise
+        if not summary.patterns:
+            return "No recurring patterns or issues were found across the analyzed sessions."
+        # Stringify the summary to "weight" less and apply example limits per pattern, so it won't overload the context
+        stringifier = SessionGroupSummaryStringifier(summary.model_dump(exclude_none=False))
+        return stringifier.stringify_patterns()
+
+    @staticmethod
     def _format_failed_sessions_note(failed_sessions: list[FailedSessionInfo], total_requested: int) -> str:
         """Short note prepended to the LLM context when the run was partial, bucketed by category."""
         if not failed_sessions:
@@ -356,13 +365,26 @@ class SummarizeSessionsTool(MaxTool):
         """Summarize sessions as a group. Returns (summary_str, summary_id, failed_sessions)."""
         from ee.hogai.session_summaries.utils import logging_session_ids
 
-        min_timestamp, max_timestamp = await database_sync_to_async(find_sessions_timestamps, thread_sensitive=False)(
-            session_ids=session_ids, team=self._team
-        )
+        # A recording can drop out between validation reads (still ingesting, deleted, or a lagging
+        # replica), so report it as failed instead of erroring the whole batch
+        found_session_ids, dropped_session_ids, min_timestamp, max_timestamp = await database_sync_to_async(
+            find_sessions_timestamps_dropping_missing, thread_sensitive=False
+        )(session_ids=session_ids, team=self._team)
+        dropped_sessions = [
+            FailedSessionInfo(
+                session_id=dropped_session_id,
+                category="skipped",
+                reason="Recording not found (it may have expired or been deleted)",
+            )
+            for dropped_session_id in dropped_session_ids
+        ]
+        # Mark dropped sessions in the progress widget, as the workflow won't report on them
+        for dropped_session_id in dropped_session_ids:
+            self._dispatch_session_progress(dropped_session_id, "skipped", 0, len(session_ids))
         trigger_session_id = self._get_trigger_session_id()
         async with Heartbeater():
             async for update_type, data in execute_summarize_session_group(
-                session_ids=session_ids,
+                session_ids=found_session_ids,
                 user=self._user,
                 team=self._team,
                 min_timestamp=min_timestamp,
@@ -403,11 +425,10 @@ class SummarizeSessionsTool(MaxTool):
                         )
                         logger.error(msg, signals_type="session-summaries")
                         raise ValueError(msg)
-                    # Stringify the summary to "weight" less and apply example limits per pattern, so it won't overload the context
-                    stringifier = SessionGroupSummaryStringifier(summary.model_dump(exclude_none=False))
-                    summary_str = stringifier.stringify_patterns()
-                    note = self._format_failed_sessions_note(failed_sessions, total_requested=len(session_ids))
-                    return note + summary_str, session_group_summary_id, failed_sessions
+                    summary_str = self._stringify_group_summary(summary)
+                    all_failed_sessions = dropped_sessions + failed_sessions
+                    note = self._format_failed_sessions_note(all_failed_sessions, total_requested=len(session_ids))
+                    return note + summary_str, session_group_summary_id, all_failed_sessions
                 else:
                     msg = f"Unexpected update type ({update_type}) in session group summarization (session_ids: {logging_session_ids(session_ids)})."  # type: ignore[unreachable]
                     logger.error(msg, signals_type="session-summaries")
