@@ -44,7 +44,7 @@ from products.warehouse_sources.backend.models.table import DataWarehouseTable
 from products.warehouse_sources.backend.temporal.data_imports.sources.common.registry import SourceRegistry
 
 if TYPE_CHECKING:
-    from posthog.ducklake.models import DuckgresServer
+    from products.managed_warehouse.backend.facade.models import DuckgresServer
 
 logger = structlog.get_logger(__name__)
 
@@ -155,7 +155,7 @@ def _ensure_managed_source_locked(*, team_id: int, server: DuckgresServer) -> Ex
 
 def ensure_managed_warehouse_direct_source(*, team_id: int, organization_id: str | UUID) -> ExternalDataSource:
     """Create or refresh the team's managed-warehouse query source on the org root credential."""
-    from posthog.ducklake.models import DuckgresServer  # noqa: PLC0415
+    from products.managed_warehouse.backend.facade.models import DuckgresServer  # noqa: PLC0415
 
     with transaction.atomic():
         server = DuckgresServer.objects.select_for_update().get(organization_id=organization_id)
@@ -165,7 +165,7 @@ def ensure_managed_warehouse_direct_source(*, team_id: int, organization_id: str
 
 def reconcile_managed_warehouse_tables(*, team_id: int, organization_id: str | UUID) -> None:
     """Discover and register the org-wide managed-warehouse catalog for this team's source."""
-    from posthog.ducklake.models import DuckgresServer  # noqa: PLC0415
+    from products.managed_warehouse.backend.facade.models import DuckgresServer  # noqa: PLC0415
 
     with transaction.atomic():
         # Check before ensure: a tombstoned source means the warehouse was deprovisioned
@@ -261,7 +261,7 @@ def update_managed_warehouse_root_password(*, organization_id: str | UUID, passw
     fan out to all of them in the same transaction — otherwise every source holds a stale
     password and fails silently.
     """
-    from posthog.ducklake.models import DuckgresServer  # noqa: PLC0415
+    from products.managed_warehouse.backend.facade.models import DuckgresServer  # noqa: PLC0415
 
     with transaction.atomic():
         server = DuckgresServer.objects.select_for_update().get(organization_id=organization_id)
@@ -281,7 +281,7 @@ def soft_delete_managed_warehouse_sources(*, organization_id: str | UUID) -> Non
     Per-team state needs no disabling here: deprovisioning removes the org's team rows
     from the duckgres control plane, which is the read source for membership.
     """
-    from posthog.ducklake.models import DuckgresServer  # noqa: PLC0415
+    from products.managed_warehouse.backend.facade.models import DuckgresServer  # noqa: PLC0415
 
     now = timezone.now()
     with transaction.atomic():
