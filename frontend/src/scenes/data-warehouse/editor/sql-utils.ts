@@ -79,6 +79,15 @@ const tryParseSelect = async (query: string): Promise<ASTNode | null> => {
     }
 }
 
+/** True when the query's top-level SELECT has an ORDER BY clause. */
+export const queryHasOrderBy = async (query: string | null): Promise<boolean> => {
+    if (!query) {
+        return false
+    }
+    const orderBy = (await tryParseSelect(query))?.order_by
+    return Array.isArray(orderBy) && orderBy.length > 0
+}
+
 /** Collect all table names from a JoinExpr chain. */
 const collectTablesFromJoinExpr = (joinExpr: ASTNode | null): string[] => {
     const tables: string[] = []
