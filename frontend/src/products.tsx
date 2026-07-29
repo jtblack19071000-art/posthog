@@ -1501,6 +1501,13 @@ export const fileSystemTypes = {
         filterKey: 'task',
         flag: FEATURE_FLAGS.TASKS,
     },
+    ticket: {
+        name: 'Ticket',
+        iconType: 'conversations',
+        iconColor: ['var(--color-product-support-light)', 'var(--color-product-support-dark)'] as FileSystemIconColor,
+        href: (ref: string) => urls.supportTicketDetail(ref),
+        filterKey: 'ticket',
+    },
     user_interview: {
         name: 'User research',
         iconType: 'user_interview',
@@ -2257,7 +2264,7 @@ export const getTreeItemsProducts = (): FileSystemImport[] => [
         href: urls.supportTickets(),
         type: 'conversations',
         iconType: 'conversations',
-        iconColor: ['var(--color-product-support-light)'] as FileSystemIconColor,
+        iconColor: ['var(--color-product-support-light)', 'var(--color-product-support-dark)'] as FileSystemIconColor,
         sceneKey: 'SupportTickets',
         sceneKeys: ['SupportTickets', 'SupportTicketDetail', 'SupportSettings'],
     },
