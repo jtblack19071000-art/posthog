@@ -379,6 +379,13 @@ export const ConversationsViewsCreateBody = /* @__PURE__ */ zod.object({
         .describe(
             'Whether the current user has favorited this view. Favorited views sort to the top of the list. Favorites are personal to each user.'
         ),
+    visibility: zod
+        .enum(['private', 'shared'])
+        .describe('\* `private` - Private (only visible to creator)\n\* `shared` - Shared with team')
+        .optional()
+        .describe(
+            "Who can see this view. 'private' means only the user who created it; 'shared' (the default) means the whole team.\n\n\* `private` - Private (only visible to creator)\n\* `shared` - Shared with team"
+        ),
 })
 
 export const conversationsViewsPartialUpdateBodyNameMax = 400
@@ -396,6 +403,13 @@ export const ConversationsViewsPartialUpdateBody = /* @__PURE__ */ zod.object({
         .optional()
         .describe(
             'Whether the current user has favorited this view. Favorited views sort to the top of the list. Favorites are personal to each user.'
+        ),
+    visibility: zod
+        .enum(['private', 'shared'])
+        .describe('\* `private` - Private (only visible to creator)\n\* `shared` - Shared with team')
+        .optional()
+        .describe(
+            "Who can see this view. 'private' means only the user who created it; 'shared' (the default) means the whole team.\n\n\* `private` - Private (only visible to creator)\n\* `shared` - Shared with team"
         ),
 })
 

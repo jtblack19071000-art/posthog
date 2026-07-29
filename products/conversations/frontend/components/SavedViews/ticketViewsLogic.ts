@@ -13,6 +13,7 @@ import {
     conversationsViewsPartialUpdate,
 } from '../../generated/api'
 import type { PatchedTicketViewApi, TicketViewApiFilters } from '../../generated/api.schemas'
+import { conversationsViewsCreateBodyNameMax } from '../../generated/api.zod'
 import { supportTicketsSceneLogic } from '../../scenes/tickets/supportTicketsSceneLogic'
 import type { SavedTicketView, TicketViewFilters } from '../../types'
 
@@ -24,6 +25,14 @@ export interface TicketViewChanges {
     name?: string
     filters?: TicketViewFilters
     is_favorited?: boolean
+    visibility?: 'private' | 'shared'
+}
+
+interface CreateViewPayload {
+    name: string
+    filters: TicketViewFilters
+    isPrivate?: boolean
+    isDuplicate?: boolean
 }
 
 const searchViews = createFuseSearch<SavedTicketView>(['name'])
@@ -37,7 +46,9 @@ export interface ticketViewsLogicValues {
     favoritingShortIds: string[]
     filteredViews: SavedTicketView[]
     isModalOpen: boolean
+    isPrivate: boolean
     isSaveModalOpen: boolean
+    isSavingView: boolean
     searchTerm: string
     sortedViews: SavedTicketView[]
     viewName: string
@@ -59,10 +70,7 @@ export interface ticketViewsLogicActions {
     closeSaveModal: () => {
         value: true
     }
-    createView: ({ name, filters }: { filters: TicketViewFilters; name: string }) => {
-        name: string
-        filters: TicketViewFilters
-    }
+    createView: ({ name, filters, isPrivate, isDuplicate }: CreateViewPayload) => CreateViewPayload
     createViewFailure: (
         error: string,
         errorObject?: any
@@ -72,19 +80,16 @@ export interface ticketViewsLogicActions {
     }
     createViewSuccess: (
         views: SavedTicketView[],
-        payload?: {
-            name: string
-            filters: TicketViewFilters
-        }
+        payload?: CreateViewPayload
     ) => {
         views: SavedTicketView[]
-        payload?: {
-            name: string
-            filters: TicketViewFilters
-        }
+        payload?: CreateViewPayload
     }
     deleteView: (shortId: string) => {
         shortId: string
+    }
+    duplicateView: (view: SavedTicketView) => {
+        view: SavedTicketView
     }
     loadView: (view: SavedTicketView) => {
         view: SavedTicketView
@@ -112,6 +117,9 @@ export interface ticketViewsLogicActions {
     }
     saveView: () => {
         value: true
+    }
+    setIsPrivate: (isPrivate: boolean) => {
+        isPrivate: boolean
     }
     setSearchTerm: (searchTerm: string) => {
         searchTerm: string
@@ -166,12 +174,14 @@ export const ticketViewsLogic = kea<ticketViewsLogicType>([
         updateView: (shortId: string, changes: TicketViewChanges) => ({ shortId, changes }),
         viewUpdated: (view: SavedTicketView) => ({ view }),
         toggleFavorite: (view: SavedTicketView) => ({ view }),
+        duplicateView: (view: SavedTicketView) => ({ view }),
         loadView: (view: SavedTicketView) => ({ view }),
         openModal: true,
         closeModal: true,
         openSaveModal: true,
         closeSaveModal: true,
         setViewName: (viewName: string) => ({ viewName }),
+        setIsPrivate: (isPrivate: boolean) => ({ isPrivate }),
         saveView: true,
         setSearchTerm: (searchTerm: string) => ({ searchTerm }),
     }),
@@ -184,12 +194,13 @@ export const ticketViewsLogic = kea<ticketViewsLogicType>([
                     const response = await conversationsViewsList(String(values.currentTeamId))
                     return response.results as unknown as SavedTicketView[]
                 },
-                createView: async ({ name, filters }: { name: string; filters: TicketViewFilters }) => {
+                createView: async ({ name, filters, isPrivate, isDuplicate }: CreateViewPayload) => {
                     const created = (await conversationsViewsCreate(String(values.currentTeamId), {
                         name,
                         filters: filters as TicketViewApiFilters,
+                        visibility: isPrivate ? 'private' : 'shared',
                     })) as unknown as SavedTicketView
-                    lemonToast.success('View saved')
+                    lemonToast.success(isDuplicate ? 'View duplicated' : 'View saved')
                     return [created, ...values.views]
                 },
             },
@@ -214,6 +225,16 @@ export const ticketViewsLogic = kea<ticketViewsLogicType>([
                 loadViewsFailure: () => [],
             },
         ],
+        // Tracked separately from viewsLoading, which is also true while the list reloads —
+        // gating the save button on that would block saves that haven't been submitted yet.
+        isSavingView: [
+            false,
+            {
+                createView: () => true,
+                createViewSuccess: () => false,
+                createViewFailure: () => false,
+            },
+        ],
         isModalOpen: [
             false,
             {
@@ -236,6 +257,15 @@ export const ticketViewsLogic = kea<ticketViewsLogicType>([
                 setViewName: (_, { viewName }) => viewName,
                 closeSaveModal: () => '',
                 createViewSuccess: () => '',
+            },
+        ],
+        isPrivate: [
+            false,
+            {
+                setIsPrivate: (_, { isPrivate }) => isPrivate,
+                openSaveModal: () => false,
+                closeSaveModal: () => false,
+                createViewSuccess: () => false,
             },
         ],
         searchTerm: [
@@ -285,7 +315,16 @@ export const ticketViewsLogic = kea<ticketViewsLogicType>([
             if (!name) {
                 return
             }
-            actions.createView({ name, filters: { ...values.currentFilters } })
+            actions.createView({ name, filters: { ...values.currentFilters }, isPrivate: values.isPrivate })
+        },
+        duplicateView: ({ view }) => {
+            actions.createView({
+                // Clamp to the serializer's limit so a duplicate of an already-long name still saves
+                name: `Copy of ${view.name}`.slice(0, conversationsViewsCreateBodyNameMax),
+                filters: { ...view.filters },
+                isPrivate: view.visibility === 'private',
+                isDuplicate: true,
+            })
         },
         deleteView: async ({ shortId }) => {
             try {

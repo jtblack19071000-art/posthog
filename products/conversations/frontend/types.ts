@@ -118,6 +118,7 @@ export interface SavedTicketView {
     created_at: string
     created_by: { id: number; first_name?: string; email?: string } | null
     is_favorited: boolean
+    visibility: 'private' | 'shared'
 }
 
 export interface UserBasic {
