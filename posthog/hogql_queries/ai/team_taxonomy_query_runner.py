@@ -25,6 +25,13 @@ except ImportError:
     WELL_KNOWN_EVENT_NAMES = []
 
 DEFAULT_LIMIT = 500
+DEFAULT_DAYS = 30
+MAX_DAYS = 365
+
+
+def resolve_days(days: int | None) -> int:
+    """The lookback window the query will actually use, so callers can disclose it without guessing."""
+    return min(days or DEFAULT_DAYS, MAX_DAYS)
 
 
 class TeamTaxonomyQueryRunner(TaxonomyCacheMixin, AnalyticsQueryRunner[TeamTaxonomyQueryResponse]):
@@ -44,6 +51,10 @@ class TeamTaxonomyQueryRunner(TaxonomyCacheMixin, AnalyticsQueryRunner[TeamTaxon
             limit=self.query.limit or DEFAULT_LIMIT,
             offset=self.query.offset or 0,
         )
+
+    @property
+    def days(self) -> int:
+        return resolve_days(self.query.days)
 
     def _calculate(self):
         query = self.to_query()
@@ -86,13 +97,14 @@ class TeamTaxonomyQueryRunner(TaxonomyCacheMixin, AnalyticsQueryRunner[TeamTaxon
                     count() as count
                 FROM events
                 WHERE
-                    timestamp >= now () - INTERVAL 30 DAY
+                    timestamp >= now () - toIntervalDay({days})
                 GROUP BY
                     event
                 ORDER BY
                     count DESC,
                     event ASC
-            """
+            """,
+            placeholders={"days": ast.Constant(value=self.days)},
         )
 
         if IGNORED_EVENT_NAMES:
