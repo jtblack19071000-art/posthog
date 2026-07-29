@@ -19,7 +19,8 @@ import { tracingSceneLogic, type TracingDisplayMode } from './tracingSceneLogic'
  *  - right: Compare, hidden on the Operations view where it doesn't apply.
  */
 export function TracingDisplayBar(): JSX.Element {
-    const { totalMatchingFilters, compareActive, displayMode, operationsViewEnabled } = useValues(tracingSceneLogic())
+    const { totalMatchingFilters, compareActive, displayMode, operationsViewEnabled, matchingCountsError } =
+        useValues(tracingSceneLogic())
     const { setDisplayMode } = useActions(tracingSceneLogic())
     const { featureFlags } = useValues(featureFlagLogic)
     const { facetRailCollapsed } = useValues(tracingConfigLogic)
@@ -27,7 +28,7 @@ export function TracingDisplayBar(): JSX.Element {
 
     const facetRailEnabled = !!featureFlags[FEATURE_FLAGS.TRACING_FACET_RAIL]
     const inTracesView = displayMode !== 'operations'
-    const showCount = inTracesView && !compareActive && totalMatchingFilters > 0
+    const showCount = inTracesView && !compareActive && totalMatchingFilters > 0 && !matchingCountsError
 
     // data-attrs keep the names from the two controls this one replaced, for analytics continuity.
     const displayModeOptions: LemonSegmentedButtonOption<TracingDisplayMode>[] = [
