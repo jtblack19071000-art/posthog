@@ -10,8 +10,9 @@ Every SQL source decomposes into two concerns:
 
 The wrapper stays thin: `get_schemas` opens a connection once via
 `impl.connect(config)`, threads it through each query method, and
-assembles `SourceSchema` rows; `source_for_pipeline` delegates straight
-to `impl.build_pipeline`. Subclasses usually only define:
+assembles `SourceSchema` rows; `source_for_pipeline` delegates to
+`impl.build_pipeline` unless the schema is an injected statistics table.
+Subclasses usually only define:
 
     get_implementation → MyDriverImplementation()
     source_type, get_source_config, validate_credentials
@@ -22,12 +23,20 @@ to `impl.build_pipeline`. Subclasses usually only define:
 from __future__ import annotations
 
 from abc import abstractmethod
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Generic
 
 import structlog
 
 from products.warehouse_sources.backend.models.external_data_schema import ExternalDataSchema
 from products.warehouse_sources.backend.temporal.data_imports.sources.common.base import ConfigType, SimpleSource
+from products.warehouse_sources.backend.temporal.data_imports.sources.common.database_stats import (
+    DATABASE_STATS_MARKER,
+    DatabaseStatsCatalog,
+    build_database_stats_schemas,
+    database_stats_enabled,
+    is_database_stats_row,
+)
 from products.warehouse_sources.backend.temporal.data_imports.sources.common.schema import SourceSchema
 from products.warehouse_sources.backend.temporal.data_imports.sources.common.sql.implementation import (
     SQLSourceImplementation,
@@ -58,6 +67,11 @@ class SQLSource(SimpleSource[ConfigType], Generic[ConfigType]):
 
     supports_column_selection: bool = True
     supports_row_filters: bool = True
+
+    # Statistics catalogs this source can snapshot, keyed by the engine's own table name.
+    # Empty means the source doesn't offer the "Sync database statistics" toggle, which
+    # keeps every guard below inert.
+    database_stats_catalogs: Mapping[str, DatabaseStatsCatalog] = {}
 
     @property
     @abstractmethod
@@ -116,10 +130,23 @@ class SQLSource(SimpleSource[ConfigType], Generic[ConfigType]):
         api_version: str | None = None,
     ) -> list[SourceSchema]:
         impl = self.get_implementation
+        stats_columns: dict[str, list[tuple[str, str, bool]]] = {}
         with impl.connect(config) as conn:
+            if self.database_stats_catalogs and database_stats_enabled(config):
+                # Best-effort, like the metadata lookups below it: a permissions or version
+                # failure here leaves the statistics tables out of this listing rather than
+                # failing discovery for the source's real tables.
+                try:
+                    stats_columns = self.fetch_database_stats_columns(conn, config)
+                except Exception as e:
+                    log.warning("sql_source.database_stats.column_fetch_failed", error=str(e))
+
             columns_by_table = impl.get_columns(conn, config, names)
             if not columns_by_table:
-                return []
+                # Statistics tables aren't discovered tables — a database with no
+                # (matching) user tables, or a names filter listing only statistics
+                # tables, must still surface them when the source opted in.
+                return self._database_stats_schemas(config, [], names, stats_columns)
             tables = list(columns_by_table.keys())
             primary_keys = impl.get_primary_keys(conn, config, tables)
             row_counts = impl.get_row_counts(conn, config, tables) if with_counts else {}
@@ -152,10 +179,52 @@ class SQLSource(SimpleSource[ConfigType], Generic[ConfigType]):
                     detected_primary_keys=detected_pks,
                 )
             )
-        return schemas
+        return [*schemas, *self._database_stats_schemas(config, schemas, names, stats_columns)]
+
+    def _database_stats_schemas(
+        self,
+        config: ConfigType,
+        discovered: list[SourceSchema],
+        names: list[str] | None,
+        stats_columns: dict[str, list[tuple[str, str, bool]]],
+    ) -> list[SourceSchema]:
+        # No columns means the fetch above failed: offer no statistics tables this round
+        # rather than the handful that declare their own columns and need no server
+        # lookup. The next discovery pass surfaces the full set.
+        if not self.database_stats_catalogs or not database_stats_enabled(config) or not stats_columns:
+            return []
+        return build_database_stats_schemas(
+            self.database_stats_catalogs, stats_columns, [s.name for s in discovered], names
+        )
+
+    def fetch_database_stats_columns(self, conn: Any, config: ConfigType) -> dict[str, list[tuple[str, str, bool]]]:
+        """Column metadata for this source's statistics catalogs, as the server reports it.
+
+        Sources that use this class's `get_schemas` override this. Postgres replaces
+        `get_schemas` wholesale and fetches inside it instead, so it never calls this.
+        """
+        return {}
 
     def source_for_pipeline(self, config: ConfigType, inputs: SourceInputs) -> SourceResponse:
+        # Toggle and name are cheap pre-filters; the row's marker settles it, so a
+        # customer's own table that happens to be called `pg_stat_user_tables` still
+        # syncs its own data (see `is_database_stats_row`).
+        if database_stats_enabled(config) and inputs.schema_name in self.database_stats_catalogs:
+            schema_row = ExternalDataSchema.objects.get(id=inputs.schema_id)
+            if is_database_stats_row(schema_row.schema_metadata):
+                return self.database_stats_source(config, inputs)
         return self.get_implementation.build_pipeline(config, inputs)
+
+    def database_stats_source(self, config: ConfigType, inputs: SourceInputs) -> SourceResponse:
+        """Build the SourceResponse for one injected database-statistics schema.
+
+        Only reachable on sources that expose the ``database_stats`` toggle in their
+        config; such sources must override this with their engine's collectors (see
+        the Postgres source).
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} offers the database_stats toggle but implements no stats collectors"
+        )
 
     def reconcile_schema_metadata(
         self,
@@ -167,14 +236,29 @@ class SQLSource(SimpleSource[ConfigType], Generic[ConfigType]):
 
         Returns schema names this hook soft-deleted (default impl never does;
         override to handle direct-query table cleanup).
+
+        Statistics rows are re-stamped with their marker, which the rebuilt metadata would
+        otherwise drop — losing it makes the row unroutable, so the next sync would look
+        for a table by that name and fail. Sources with no catalogs take the same path as
+        before.
         """
-        return reconcile_source_schema_metadata(source, source_schemas, team_id)
+        # Partition by the injected marker, never by name: discovery skips injecting over
+        # a real table, so a schema carrying a catalog's name here is the customer's own.
+        stats_schemas = [schema for schema in source_schemas if is_database_stats_row(schema.schema_metadata)]
+        if not stats_schemas:
+            return reconcile_source_schema_metadata(source, source_schemas, team_id)
+
+        table_schemas = [schema for schema in source_schemas if not is_database_stats_row(schema.schema_metadata)]
+        deleted = reconcile_source_schema_metadata(source, table_schemas, team_id)
+        reconcile_source_schema_metadata(source, stats_schemas, team_id, extra_metadata={DATABASE_STATS_MARKER: True})
+        return deleted
 
 
 def reconcile_source_schema_metadata(
     source: ExternalDataSource,
     source_schemas: list[SourceSchema],
     team_id: int,
+    extra_metadata: dict[str, Any] | None = None,
 ) -> list[str]:
     """Persist `schema_metadata` per schema row and prune stale `enabled_columns`.
 
@@ -197,7 +281,9 @@ def reconcile_source_schema_metadata(
             source_table_name=source_schema.source_table_name,
         )
         existing_config: dict[str, Any] = dict(row.sync_type_config) if isinstance(row.sync_type_config, dict) else {}
-        existing_config["schema_metadata"] = new_metadata
+        # `extra_metadata` re-stamps caller-owned keys the rebuilt metadata would drop
+        # (the database-statistics marker), so they heal on every discovery pass.
+        existing_config["schema_metadata"] = {**new_metadata, **(extra_metadata or {})}
 
         available_names = extract_available_column_names(new_metadata)
         pruned_enabled_columns, removed_columns = prune_enabled_columns(row.enabled_columns, available_names)
