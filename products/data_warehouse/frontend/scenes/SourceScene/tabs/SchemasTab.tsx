@@ -29,6 +29,7 @@ import { urls } from 'scenes/urls'
 
 import {
     DataWarehouseSyncInterval,
+    OrNever,
     ExternalDataSchemaStatus,
     ExternalDataSource,
     ExternalDataSourceSchema,
@@ -55,7 +56,7 @@ import {
 import { DirectQuerySchemasTab } from './DirectQuerySchemasTab'
 import { sourceSettingsLogic } from './sourceSettingsLogic'
 
-const frequencyRank = (frequency: DataWarehouseSyncInterval | null | undefined): number =>
+const frequencyRank = (frequency: DataWarehouseSyncInterval | OrNever | null | undefined): number =>
     frequency ? SYNC_FREQUENCY_ORDER.indexOf(frequency) : -1
 
 export interface SchemasTabProps {

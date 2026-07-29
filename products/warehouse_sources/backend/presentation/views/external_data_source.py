@@ -2515,11 +2515,17 @@ class ExternalDataSourceViewSet(TeamAndOrgViewSetMixin, AccessControlViewSetMixi
                 sync_type_config = {"schema_metadata": schema_metadata}
 
             # CDC schemas benefit from a tighter poll cadence — the extraction workflow is cheap
-            # and the value prop is near-real-time. Other sync types use the 6h default.
+            # and the value prop is near-real-time. Everything else uses the source's declared
+            # default — `None` is the "never" frequency (import on create, then only manual syncs).
+            # Tests replace the registry source wholesale (MagicMock), so anything that isn't a real
+            # interval or None falls back to the platform default rather than reaching the insert.
+            declared_default_interval = source.default_sync_frequency_interval
+            if declared_default_interval is not None and not isinstance(declared_default_interval, timedelta):
+                declared_default_interval = timedelta(hours=6)
             schema_sync_frequency_interval = (
                 timedelta(minutes=5)
                 if is_cdc_schema and not cdc_not_set_up and new_source_model.supports_scheduled_sync
-                else timedelta(hours=6)
+                else declared_default_interval
             )
             schema_model = ExternalDataSchema.objects.create(
                 name=schema_name,

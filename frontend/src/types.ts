@@ -6426,7 +6426,8 @@ export interface ExternalDataSourceSchema extends SimpleExternalDataSourceSchema
     /** Seconds subtracted from the incremental watermark at sync time to re-read a rolling overlap
      *  window (catches late/backdated rows). Timestamp/date incremental fields only. */
     incremental_field_lookback_seconds?: number | null
-    sync_frequency: DataWarehouseSyncInterval
+    /** `never` is the "Manual" cadence: the schedule recurs on nothing, syncs are explicit. */
+    sync_frequency: DataWarehouseSyncInterval | OrNever
     description?: string | null
     should_sync_default?: boolean
     primary_key_columns: string[] | null

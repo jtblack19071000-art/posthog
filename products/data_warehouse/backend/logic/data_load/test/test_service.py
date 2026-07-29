@@ -455,3 +455,32 @@ def test_bulk_update_edj_mixed_skip_fail_and_success():
     assert [sid for sid, _ in failures] == [str(broken.id)]
     assert create_mock.call_count == 0
     assert update_mock.call_count == 3
+
+
+# ---------------------------------------------------------------------------
+# The "never" sync frequency (a null interval): the schedule is built with no
+# recurrence spec, so it cannot fire on its own — pause state, settings saves and
+# cadence re-issues are all irrelevant to it. Excel schemas default to it.
+# ---------------------------------------------------------------------------
+
+
+def test_get_sync_schedule_with_never_frequency_has_no_recurrence():
+    team = _sync_team()
+    schema = _make_schema(team, _make_source(team, source_type="Excel"))
+    schema.sync_frequency_interval = None
+    schema.save()
+
+    schedule = get_sync_schedule(schema, should_sync=True)
+
+    assert list(schedule.spec.intervals) == []
+    assert schedule.state.paused is False
+
+
+def test_get_sync_schedule_keeps_recurrence_for_interval_frequencies():
+    team = _sync_team()
+    schema = _make_schema(team, _make_source(team, source_type="Postgres"))
+
+    schedule = get_sync_schedule(schema, should_sync=True)
+
+    assert len(schedule.spec.intervals) == 1
+    assert schedule.spec.intervals[0].every == dt.timedelta(hours=6)

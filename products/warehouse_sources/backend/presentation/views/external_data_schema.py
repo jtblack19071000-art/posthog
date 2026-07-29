@@ -559,7 +559,14 @@ class ExternalDataSchemaSerializer(serializers.ModelSerializer):
     def to_representation(self, instance: ExternalDataSchema) -> dict:
         ret = super().to_representation(instance)
         ret["sync_type"] = ExternalDataSchema.SyncType(instance.sync_type) if instance.sync_type is not None else None
-        ret["sync_frequency"] = sync_frequency_interval_to_sync_frequency(instance.sync_frequency_interval)
+        # A null interval is the "never" frequency (schedule exists, recurs on nothing). The shared
+        # mapping returns None for it because saved queries use null as "not scheduled" — here it
+        # round-trips as the "never" choice the write side already accepts.
+        ret["sync_frequency"] = (
+            "never"
+            if instance.sync_frequency_interval is None
+            else sync_frequency_interval_to_sync_frequency(instance.sync_frequency_interval)
+        )
         ret["sync_time_of_day"] = (
             self.fields["sync_time_of_day"].to_representation(instance.sync_time_of_day)
             if instance.sync_time_of_day

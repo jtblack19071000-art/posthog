@@ -110,7 +110,7 @@ def to_temporal_schedule(
     inputs,
     hour_of_day=0,
     minute_of_hour=0,
-    sync_frequency=timedelta(hours=6),
+    sync_frequency: timedelta | None = timedelta(hours=6),
     should_sync=True,
 ):
     action = ScheduleActionStartWorkflow(
@@ -130,16 +130,22 @@ def to_temporal_schedule(
     schedule_start = datetime.combine(datetime.now(UTC).date(), sync_time, tzinfo=UTC)
 
     # Create the spec for the schedule based on the sync frequency and sync time
-    # The sync time is applied using a combination of the offset and the start_at time
-    spec = ScheduleSpec(
-        intervals=[
-            ScheduleIntervalSpec(
-                every=sync_frequency,
-                offset=timedelta(minutes=sync_time.hour * 60 + sync_time.minute) % sync_frequency,
-            )
-        ],
-        start_at=schedule_start,
-    )
+    # The sync time is applied using a combination of the offset and the start_at time.
+    # A null frequency is the "never" cadence: the schedule carries no recurrence at all and exists
+    # only as the target for manual triggers (the initial import, resync) — it can't fire on its
+    # own no matter what pauses or unpauses it.
+    if sync_frequency is None:
+        spec = ScheduleSpec(start_at=schedule_start)
+    else:
+        spec = ScheduleSpec(
+            intervals=[
+                ScheduleIntervalSpec(
+                    every=sync_frequency,
+                    offset=timedelta(minutes=sync_time.hour * 60 + sync_time.minute) % sync_frequency,
+                )
+            ],
+            start_at=schedule_start,
+        )
 
     return Schedule(
         action=action,

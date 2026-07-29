@@ -12,6 +12,7 @@ import { AccessControlLevel, AccessControlResourceType } from '~/types'
 
 import { SourceFormComponent } from 'products/data_warehouse/frontend/shared/components/forms/SourceForm'
 
+import { getCustomSourceUi } from '../../customSourceUi'
 import { availableSourcesLogic } from '../../NewSourceScene/availableSourcesLogic'
 import { buildKeaFormDefaultFromSourceDetails } from '../../NewSourceScene/sourceWizardLogic'
 import { CDCSection } from './CDCSection'
@@ -75,6 +76,13 @@ function UpdateSourceConnectionFormContainer(): JSX.Element {
 
     if (!sourceFieldConfig || !source) {
         return <LemonSkeleton />
+    }
+
+    // Sources whose configuration isn't a credentials form (e.g. an uploaded file with a
+    // re-upload flow) register a replacement in `customSourceUi` — this tab stays source-agnostic.
+    const CustomConfigurationForm = getCustomSourceUi(source.source_type)?.ConfigurationForm
+    if (CustomConfigurationForm) {
+        return <CustomConfigurationForm />
     }
 
     return (

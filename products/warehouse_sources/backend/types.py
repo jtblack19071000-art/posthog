@@ -1296,6 +1296,7 @@ class ExternalDataSourceType(models.TextChoices):
     DUCKLAKE = "DuckLake", "DuckLake"
     STARBURST = "Starburst", "Starburst"
     EASYBILL = "Easybill", "Easybill"
+    EXCEL = "Excel", "Excel"
 
 
 # Maps a source type to the direct-SQL engine that can query it live. A source type is only
