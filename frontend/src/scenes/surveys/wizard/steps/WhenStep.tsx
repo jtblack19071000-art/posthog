@@ -1,7 +1,14 @@
 import { useActions, useValues } from 'kea'
 
 import { IconInfo, IconX } from '@posthog/icons'
-import { LemonButton, LemonCheckbox, LemonInput, LemonSegmentedButton, LemonSnack } from '@posthog/lemon-ui'
+import {
+    LemonBanner,
+    LemonButton,
+    LemonCheckbox,
+    LemonInput,
+    LemonSegmentedButton,
+    LemonSnack,
+} from '@posthog/lemon-ui'
 
 import { PropertyFilters } from 'lib/components/PropertyFilters/PropertyFilters'
 import { TaxonomicFilterGroupType } from 'lib/components/TaxonomicFilter/types'
@@ -18,11 +25,13 @@ import {
     SurveySchedule,
 } from '~/types'
 
+import { surveyEventLibsLogic } from '../../surveyEventLibsLogic'
 import {
     SUPPORTED_OPERATORS,
     convertArrayToPropertyFilters,
     convertPropertyFiltersToArray,
     getEventPropertyFilterCount,
+    getServerSideOnlyEventWarning,
     useExcludedObjectProperties,
 } from '../../SurveyEventTrigger'
 import { surveyLogic } from '../../surveyLogic'
@@ -43,6 +52,7 @@ export function WhenStep(): JSX.Element {
     const { survey } = useValues(surveyLogic)
     const { setSurveyValue } = useActions(surveyLogic)
     const { recommendedFrequency } = useValues(surveyWizardLogic({ id: survey.id || 'new' }))
+    const { nonClientSideLibsByEvent } = useValues(surveyEventLibsLogic({ id: survey.id || 'new' }))
 
     const conditions: Partial<SurveyDisplayConditions> = survey.conditions || {}
     const appearance: Partial<SurveyAppearance> = survey.appearance || {}
@@ -225,6 +235,7 @@ export function WhenStep(): JSX.Element {
                                 </div>
                                 {triggerEvents.map((event) => {
                                     const propertyFilterCount = getEventPropertyFilterCount(event.propertyFilters)
+                                    const nonClientSideLibs = nonClientSideLibsByEvent[event.name]
 
                                     return (
                                         <WizardPanel key={event.name} className="bg-bg-light">
@@ -250,6 +261,11 @@ export function WhenStep(): JSX.Element {
                                                     type="tertiary"
                                                 />
                                             </div>
+                                            {!!nonClientSideLibs?.length && (
+                                                <LemonBanner type="warning" className="mb-3">
+                                                    {getServerSideOnlyEventWarning(event.name, nonClientSideLibs)}
+                                                </LemonBanner>
+                                            )}
                                             <PropertyFilters
                                                 propertyFilters={convertPropertyFiltersToArray(event.propertyFilters)}
                                                 onChange={(filters: AnyPropertyFilter[]) =>
