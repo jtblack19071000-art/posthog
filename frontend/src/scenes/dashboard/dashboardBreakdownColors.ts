@@ -1,15 +1,9 @@
 import { DataColorToken, dataColorVars } from 'lib/colors'
-import {
-    getFunnelDatasetKey,
-    getTrendDatasetKey,
-    isNullBreakdown,
-    isOtherBreakdown,
-    sortCohorts,
-} from 'scenes/insights/utils'
+import { getFunnelDatasetKey, getTrendDatasetKey, isNullBreakdown, isOtherBreakdown } from 'scenes/insights/utils'
 
 import { BreakdownFilter } from '~/queries/schema/schema-general'
 import { hasBreakdownFilter, isFunnelsQuery, isInsightVizNode, isRetentionQuery, isTrendsQuery } from '~/queries/utils'
-import { CohortType, DashboardTile, FunnelVizType, QueryBasedInsightModel } from '~/types'
+import { DashboardTile, FunnelVizType, QueryBasedInsightModel } from '~/types'
 
 export type BreakdownColorSource = 'auto' | 'manual'
 
@@ -188,11 +182,13 @@ export function hasUnresolvedBreakdownTiles(insightTiles: DashboardTile<QueryBas
     })
 }
 
+/** Deduplicated breakdown values across all tiles, ordered the way auto-assignment ranks
+ * them, so the colors modal lists values in the order their colors are handed out. */
 export function extractBreakdownValues(
-    insightTiles: DashboardTile<QueryBasedInsightModel>[] | null,
-    cohorts: CohortType[] | null
+    insightTiles: DashboardTile<QueryBasedInsightModel>[] | null
 ): BreakdownValueAndType[] {
-    return extractBreakdownValuesByTile(insightTiles)
+    const tileBreakdownValues = extractBreakdownValuesByTile(insightTiles)
+    return tileBreakdownValues
         .flat()
         .reduce<BreakdownValueAndType[]>((acc, curr) => {
             if (!acc.some((x) => x.breakdownValue === curr.breakdownValue && x.breakdownType === curr.breakdownType)) {
@@ -200,18 +196,28 @@ export function extractBreakdownValues(
             }
             return acc
         }, [])
-        .sort((a, b) => {
-            if (a.breakdownType === 'cohort' && b.breakdownType === 'cohort') {
-                return sortCohorts(a.breakdownValue, b.breakdownValue, cohorts)
-            }
+        .sort(buildAssignmentRankComparator(collectValueTileStats(tileBreakdownValues)))
+}
 
-            // put cohorts at the end
-            if (a.breakdownType === 'cohort' || b.breakdownType === 'cohort') {
-                return a.breakdownType === 'cohort' ? 1 : -1
-            }
+export type BreakdownValueSections = {
+    /** Values on two or more insights, in assignment rank order; these get dashboard-wide colors. */
+    shared: BreakdownValueAndType[]
+    /** Values on a single insight, which keep that insight's own colors. */
+    single: BreakdownValueAndType[]
+}
 
-            return String(a.breakdownValue).localeCompare(String(b.breakdownValue))
-        })
+/** Ranked breakdown values split by whether multiple insights share them. Only shared
+ * values receive a dashboard-wide color, so the colors modal leads with those and tucks
+ * single-insight values into a collapsed section. */
+export function extractBreakdownValueSections(
+    insightTiles: DashboardTile<QueryBasedInsightModel>[] | null
+): BreakdownValueSections {
+    const isShared = buildSharedBreakdownValueLookup(extractBreakdownValuesByTile(insightTiles))
+    const ranked = extractBreakdownValues(insightTiles)
+    return {
+        shared: ranked.filter((value) => isShared(value)),
+        single: ranked.filter((value) => !isShared(value)),
+    }
 }
 
 /** Sentinel rows keep their built-in muted/fixed treatment instead of an assigned palette color. */
@@ -248,6 +254,44 @@ function breakdownValueTileKey(value: BreakdownValueAndType): string {
     return `${value.breakdownType ?? 'event'}\u0000${value.breakdownValue}`
 }
 
+type ValueTileStats = Map<string, { value: BreakdownValueAndType; tiles: number[]; positionSum: number }>
+
+function collectValueTileStats(tileBreakdownValues: BreakdownValueAndType[][]): ValueTileStats {
+    const valueTiles: ValueTileStats = new Map()
+    tileBreakdownValues.forEach((values, tileIndex) => {
+        values.forEach((value, position) => {
+            const key = breakdownValueTileKey(value)
+            const entry = valueTiles.get(key)
+            if (entry) {
+                entry.tiles.push(tileIndex)
+                entry.positionSum += position
+            } else {
+                valueTiles.set(key, { value, tiles: [tileIndex], positionSum: position })
+            }
+        })
+    })
+    return valueTiles
+}
+
+// Rank by re-use first, so the values shared by the most charts claim the earliest
+// slots. Ties break by the values' ranking within their own charts: each tile's value
+// list is in chart series order, and positions are summed across a value's tiles,
+// which compares like the average because tile counts are equal whenever the sum is
+// reached. Plain value order settles full ties (e.g. values leading disjoint tiles).
+function buildAssignmentRankComparator(
+    valueTiles: ValueTileStats
+): (a: BreakdownValueAndType, b: BreakdownValueAndType) => number {
+    return (a, b) => {
+        const entryA = valueTiles.get(breakdownValueTileKey(a))
+        const entryB = valueTiles.get(breakdownValueTileKey(b))
+        return (
+            (entryB?.tiles.length ?? 0) - (entryA?.tiles.length ?? 0) ||
+            (entryA?.positionSum ?? 0) - (entryB?.positionSum ?? 0) ||
+            compareAssignmentOrder(a, b)
+        )
+    }
+}
+
 /** Membership test for values that appear on two or more tiles. Only those receive a
  * dashboard-wide auto color: cross-tile consistency is what the feature buys, and a value
  * unique to one tile would burn a palette slot every other tile then has to avoid. */
@@ -268,12 +312,14 @@ export function buildSharedBreakdownValueLookup(
  *
  * Stability comes from persistence, not from the algorithm: manual pins never move, and
  * persisted auto entries keep their slots unless two of them meet on one tile with the same
- * slot (a new tile landed, or the entry predates collision-aware assignment). Uncovered
- * shared values and collision-displaced auto entries are then assigned in deterministic
- * order: the lowest globally-unused slot while slots last, then a slot the value's own
- * tiles don't show yet, then the slot least used on those tiles. A duplicate color on two
- * different charts is invisible; on one chart it isn't, so exhaustion prefers cross-tile
- * reuse over within-tile reuse.
+ * slot (a new tile landed, or the entry predates collision-aware assignment); of such a
+ * pair, the lower-ranked entry moves. Uncovered shared values and displaced entries are
+ * ranked by how many charts re-use them, most first: cross-tile consistency is what an
+ * auto color buys, so the values shared by the most charts claim the first palette slots.
+ * Re-use ties break by the values' ranking within their own charts, then by a
+ * locale-independent value order. Each value takes the lowest globally-unused slot while
+ * slots last, then a slot its own tiles don't show yet, then the slot least used on those
+ * tiles: a duplicate color on two different charts is invisible, on one chart it isn't.
  *
  * Returns the full config list: existing entries in their original order (re-slotted ones
  * replaced in place, so an unchanged dashboard round-trips deep-equal for the save diff),
@@ -288,20 +334,10 @@ export function applyAutoBreakdownColors(
         return [...existingConfigs]
     }
 
-    const valueTiles = new Map<string, { value: BreakdownValueAndType; tiles: number[] }>()
-    tileBreakdownValues.forEach((values, tileIndex) => {
-        for (const value of values) {
-            const key = breakdownValueTileKey(value)
-            const entry = valueTiles.get(key)
-            if (entry) {
-                entry.tiles.push(tileIndex)
-            } else {
-                valueTiles.set(key, { value, tiles: [tileIndex] })
-            }
-        }
-    })
+    const valueTiles = collectValueTileStats(tileBreakdownValues)
     const tilesOf = (value: BreakdownValueAndType): number[] =>
         valueTiles.get(breakdownValueTileKey(value))?.tiles ?? []
+    const compareAssignmentRank = buildAssignmentRankComparator(valueTiles)
 
     // Per-tile slot usage drives collision checks; global usage keeps distinct values on
     // distinct colors while free slots last.
@@ -328,10 +364,10 @@ export function applyAutoBreakdownColors(
         }
     }
 
-    // Walking persisted auto entries in assignment order means that of a colliding pair,
-    // the later-sorted value is the one that moves.
+    // Walking persisted auto entries in rank order means that of a colliding pair, the
+    // lower-ranked value (re-used by fewer charts, or trailing in chart order) moves.
     const displaced: BreakdownValueAndType[] = []
-    for (const config of [...autoConfigs].sort(compareAssignmentOrder)) {
+    for (const config of [...autoConfigs].sort(compareAssignmentRank)) {
         const slot = presetTokenToSlot(config.colorToken, paletteSize)!
         const tiles = tilesOf(config)
         const collidesWithinTile = tiles.some((tile) => (tileSlotCounts[tile].get(slot) ?? 0) > 0)
@@ -353,7 +389,7 @@ export function applyAutoBreakdownColors(
 
     const allSlots = Array.from({ length: paletteSize }, (_, slot) => slot)
     const assignments = new Map<string, BreakdownColorConfig>()
-    for (const candidate of [...uncovered, ...displaced].sort(compareAssignmentOrder)) {
+    for (const candidate of [...uncovered, ...displaced].sort(compareAssignmentRank)) {
         const tiles = tilesOf(candidate)
         const usedOnOwnTiles = (slot: number): number =>
             tiles.reduce((sum, tile) => sum + (tileSlotCounts[tile].get(slot) ?? 0), 0)

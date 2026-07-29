@@ -1,6 +1,6 @@
 import { useActions, useValues } from 'kea'
 
-import { LemonLabel, LemonModal, LemonSelect, LemonTag } from '@posthog/lemon-ui'
+import { LemonCollapse, LemonLabel, LemonModal, LemonSelect, LemonTag } from '@posthog/lemon-ui'
 import { LemonButton, LemonColorPicker, LemonTable, LemonTableColumns } from '@posthog/lemon-ui'
 
 import { DashboardEventSource } from 'lib/utils/eventUsageLogic'
@@ -13,12 +13,17 @@ import { propertyDefinitionsModel } from '~/models/propertyDefinitionsModel'
 import { BreakdownFilter } from '~/queries/schema/schema-general'
 import { DashboardMode } from '~/types'
 
-import { BreakdownColorConfig, denormalizeBreakdownValue, findBreakdownColorConfig } from './dashboardBreakdownColors'
+import {
+    BreakdownColorConfig,
+    BreakdownValueAndType,
+    denormalizeBreakdownValue,
+    findBreakdownColorConfig,
+} from './dashboardBreakdownColors'
 import { dashboardInsightColorsModalLogic } from './dashboardInsightColorsModalLogic'
 import { dashboardLogic } from './dashboardLogic'
 
 export function DashboardInsightColorsModal(): JSX.Element {
-    const { isOpen, insightTilesLoading, breakdownValues } = useValues(dashboardInsightColorsModalLogic)
+    const { isOpen, insightTilesLoading, breakdownValueSections } = useValues(dashboardInsightColorsModalLogic)
     const { hideInsightColorsModal } = useActions(dashboardInsightColorsModalLogic)
 
     const { themes: _themes, themesLoading } = useValues(dataColorThemesLogic)
@@ -34,6 +39,19 @@ export function DashboardInsightColorsModal(): JSX.Element {
     const ensureEditMode = (): void => {
         if (dashboardMode !== DashboardMode.Edit) {
             setDashboardMode(DashboardMode.Edit, DashboardEventSource.DashboardInsightColorsModal)
+        }
+    }
+
+    const toRow = (breakdownValue: BreakdownValueAndType): BreakdownColorConfig => {
+        const config = findBreakdownColorConfig(
+            effectiveBreakdownColors,
+            breakdownValue.breakdownValue,
+            breakdownValue.breakdownType
+        )
+        return {
+            ...breakdownValue,
+            colorToken: config?.colorToken || null,
+            source: config?.source,
         }
     }
 
@@ -122,25 +140,29 @@ export function DashboardInsightColorsModal(): JSX.Element {
 
             <LemonLabel className="mt-4">Breakdown colors</LemonLabel>
             <p className="text-muted-alt mb-4">
-                Breakdown values get a consistent color across all insights on this dashboard. Pick a color to pin a
-                value to it. <i>Note: This works for trend, funnel, and retention insights.</i>
+                Breakdown values that appear on multiple insights share one color across this dashboard, listed here
+                with the most widely shared first. Values on a single insight keep that insight's own colors. Pick a
+                color to pin a value to it.
             </p>
             <LemonTable
                 columns={columns}
-                dataSource={breakdownValues.map((breakdownValue) => {
-                    const config = findBreakdownColorConfig(
-                        effectiveBreakdownColors,
-                        breakdownValue.breakdownValue,
-                        breakdownValue.breakdownType
-                    )
-                    return {
-                        ...breakdownValue,
-                        colorToken: config?.colorToken || null,
-                        source: config?.source,
-                    }
-                })}
+                dataSource={breakdownValueSections.shared.map(toRow)}
                 loading={insightTilesLoading || undefined}
             />
+            {breakdownValueSections.single.length > 0 ? (
+                <LemonCollapse
+                    className="mt-4"
+                    panels={[
+                        {
+                            key: 'single-insight-values',
+                            header: `Values on a single insight (${breakdownValueSections.single.length})`,
+                            content: (
+                                <LemonTable columns={columns} dataSource={breakdownValueSections.single.map(toRow)} />
+                            ),
+                        },
+                    ]}
+                />
+            ) : null}
             {insightTilesLoading ? (
                 <p className="text-muted-alt mt-2">Tiles are still loading. More breakdown values may appear.</p>
             ) : null}
