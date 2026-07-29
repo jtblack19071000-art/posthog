@@ -1,4 +1,16 @@
-import { MakeLogicType, actions, kea, key, listeners, path, props, reducers, selectors } from 'kea'
+import {
+    MakeLogicType,
+    actions,
+    afterMount,
+    beforeUnmount,
+    kea,
+    key,
+    listeners,
+    path,
+    props,
+    reducers,
+    selectors,
+} from 'kea'
 
 // The optimistic run opened on send, before the task/run exist. `streamKey` is the client key the pending
 // `RunSurface` (and its seeded `runStreamLogic`) bind to; `taskId`/`runId` are filled once known (reserved
@@ -61,6 +73,67 @@ export type runnerPanelLogicType = MakeLogicType<
     runnerPanelLogicMeta
 >
 
+// Embedded panels (Max's side panel) remember their open run per browser tab so a full page load —
+// e.g. following a link the assistant produced — restores it. Session-scoped on purpose: a new tab
+// or browser session starts at the composer. The scene singleton is URL-driven and never persists.
+const storageKey = (panelId: string): string => `posthog_ai_runner_panel_active_creation:${panelId}`
+
+// Chat handoff: when agent-driven navigation (see `toolNavigationLogic`) is about to unmount a
+// full-page run view, the run is handed to an embedded panel so the conversation follows the user.
+// Mounted embedded instances adopt it immediately; otherwise it parks here until one mounts (the
+// side panel opening as part of the same navigation).
+const mountedEmbeddedPanels = new Set<runnerPanelLogicType>()
+let pendingRunHandoff: ActiveCreation | null = null
+
+export function clearPendingRunHandoff(): void {
+    pendingRunHandoff = null
+}
+
+/** Point an embedded runner panel at `creation`, now or when one next mounts. No-op if one already shows it. */
+export function handOffRunToEmbeddedPanel(creation: ActiveCreation): void {
+    for (const panel of mountedEmbeddedPanels) {
+        if (panel.values.activeCreation?.streamKey === creation.streamKey) {
+            return
+        }
+    }
+    const first: runnerPanelLogicType | undefined = mountedEmbeddedPanels.values().next().value
+    if (first) {
+        first.actions.setActiveCreation(creation)
+    } else {
+        pendingRunHandoff = creation
+    }
+}
+
+function persistActiveCreation(panelId: string | undefined, creation: ActiveCreation | null): void {
+    if (!panelId) {
+        return
+    }
+    try {
+        // Only a creation bound to a server run can be rebound after a reload; optimistic
+        // pre-run creations have nothing to restore.
+        if (creation?.taskId && creation.runId) {
+            sessionStorage.setItem(storageKey(panelId), JSON.stringify(creation))
+        } else if (!creation) {
+            sessionStorage.removeItem(storageKey(panelId))
+        }
+    } catch {
+        // sessionStorage might be unavailable
+    }
+}
+
+function readPersistedActiveCreation(panelId: string | undefined): ActiveCreation | null {
+    if (!panelId) {
+        return null
+    }
+    try {
+        const stored = sessionStorage.getItem(storageKey(panelId))
+        const parsed = stored ? JSON.parse(stored) : null
+        return parsed?.streamKey && parsed?.taskId && parsed?.runId ? (parsed as ActiveCreation) : null
+    } catch {
+        return null
+    }
+}
+
 export const runnerPanelLogic = kea<runnerPanelLogicType>([
     path(['products', 'posthog_ai', 'frontend', 'logics', 'runnerPanelLogic']),
     props({} as RunnerPanelLogicProps),
@@ -114,17 +187,21 @@ export const runnerPanelLogic = kea<runnerPanelLogicType>([
         ],
     }),
 
-    listeners(({ actions, values }) => ({
+    listeners(({ actions, values, props }) => ({
         // Opening a task (from the composer or from history) collapses the history list so the run takes
         // over the panel, and remembers whether it came from there — read-then-clear works because
         // reducers for this same dispatch run before listeners.
-        setActiveCreation: () => {
+        setActiveCreation: ({ creation }) => {
+            persistActiveCreation(props.panelId, creation)
             if (values.historyExpanded) {
                 actions.setCameFromHistory(true)
                 actions.setHistoryExpanded(false)
             } else {
                 actions.setCameFromHistory(false)
             }
+        },
+        clearActiveCreation: () => {
+            persistActiveCreation(props.panelId, null)
         },
         // Back walks run -> history-or-composer -> composer.
         goBack: () => {
@@ -138,4 +215,23 @@ export const runnerPanelLogic = kea<runnerPanelLogicType>([
             }
         },
     })),
+
+    afterMount((logic) => {
+        const { actions, values, props } = logic
+        if (!props.panelId) {
+            return
+        }
+        mountedEmbeddedPanels.add(logic)
+        if (!values.activeCreation) {
+            // A parked handoff wins over the persisted run: it is the reason this panel just opened.
+            const adopted = pendingRunHandoff ?? readPersistedActiveCreation(props.panelId)
+            pendingRunHandoff = null
+            if (adopted) {
+                actions.setActiveCreation(adopted)
+            }
+        }
+    }),
+    beforeUnmount((logic) => {
+        mountedEmbeddedPanels.delete(logic)
+    }),
 ])

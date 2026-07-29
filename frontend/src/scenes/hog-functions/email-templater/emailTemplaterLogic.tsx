@@ -109,6 +109,12 @@ export interface EmailTemplaterLogicProps {
     defaultValue?: EmailTemplate | null
     templating?: boolean | 'hog' | 'liquid'
     onChangeTemplating?: (templating: 'hog' | 'liquid') => void
+    /**
+     * 'modal' (default): preview with an editing modal, changes propagate on save.
+     * 'inline': the full editor rendered in place, changes propagate live (debounced) so the
+     * parent form's dirty state and save flow see them without a separate editor-level save.
+     */
+    layout?: 'modal' | 'inline'
 }
 
 function autoRevealAdvancedFields(
@@ -168,6 +174,12 @@ export interface emailTemplaterLogicActions {
         template: MessageTemplate
     }
     closeWithConfirmation: () => {
+        value: true
+    }
+    designLoaded: () => {
+        value: true
+    }
+    designUpdated: () => {
         value: true
     }
     hideAdvancedField: (key: EmailMetaFieldKey) => {
@@ -298,6 +310,8 @@ export const emailTemplaterLogic = kea<emailTemplaterLogicType>([
         setIsModalOpen: (isModalOpen: boolean) => ({ isModalOpen }),
         setIsSaveTemplateModalOpen: (isOpen: boolean) => ({ isOpen }),
         applyTemplate: (template: MessageTemplate) => ({ template }),
+        designUpdated: true,
+        designLoaded: true,
         closeWithConfirmation: true,
         setTemplatingEngine: (templating: 'hog' | 'liquid') => ({ templating }),
         saveAsTemplate: (name: string, description: string) => ({ name, description }),
@@ -442,7 +456,7 @@ export const emailTemplaterLogic = kea<emailTemplaterLogicType>([
         ],
     }),
 
-    forms(({ actions, values, props }) => ({
+    forms(({ actions, values, props, cache }) => ({
         emailTemplate: {
             defaults: props.defaultValue as EmailTemplate,
             submit: async (formValues: EmailTemplate | undefined) => {
@@ -480,17 +494,72 @@ export const emailTemplaterLogic = kea<emailTemplaterLogicType>([
                     design: htmlData.design,
                 }
 
+                cache.lastEditorDesign = htmlData.design
                 props.onChange(finalValues)
                 actions.setIsModalOpen(false)
             },
         },
     })),
 
-    listeners(({ props, values, actions }) => ({
+    listeners(({ props, values, actions, cache }) => ({
         onEmailEditorReady: () => {
             if (props.value?.design) {
+                cache.lastEditorDesign = props.value.design
+                cache.designLoadedAt = Date.now()
                 values.emailEditorRef?.editor?.loadDesign(props.value.design)
             }
+            if (props.layout === 'inline') {
+                values.emailEditorRef?.editor?.addEventListener('design:updated', () => actions.designUpdated())
+                values.emailEditorRef?.editor?.addEventListener('design:loaded', () => actions.designLoaded())
+            }
+        },
+
+        designLoaded: async (_, breakpoint) => {
+            // Re-baseline off the editor's own normalized export: unlayer rewrites loaded JSON
+            // (defaults, ids), so comparing raw stored designs against later exports would flag
+            // every load echo as an edit and falsely dirty the parent form.
+            const editor = values.emailEditorRef?.editor
+            if (!editor || props.layout !== 'inline') {
+                return
+            }
+            const htmlData: { design: JSONTemplate } = await new Promise<any>((res) => editor.exportHtml(res))
+            breakpoint()
+            cache.lastEditorDesign = htmlData.design
+        },
+
+        designUpdated: async (_, breakpoint) => {
+            // A programmatic loadDesign fires design:updated too; give designLoaded a beat to set
+            // the normalized baseline before treating events as user edits.
+            if (cache.designLoadedAt && Date.now() - cache.designLoadedAt < 1000) {
+                return
+            }
+            await breakpoint(500)
+
+            const editor = values.emailEditorRef?.editor
+            if (!editor || !values.isEmailEditorReady) {
+                return
+            }
+
+            const [htmlData, textData]: [{ html: string; design: JSONTemplate }, { text: string }] = await Promise.all([
+                new Promise<any>((res) => editor.exportHtml(res)),
+                new Promise<any>((res) => editor.exportPlainText(res)),
+            ])
+            breakpoint()
+
+            // Only real changes propagate - an export identical to the last known editor state is a
+            // load echo, and pushing it would only mark the parent form dirty.
+            if (objectsEqual(htmlData.design, cache.lastEditorDesign)) {
+                return
+            }
+            cache.lastEditorDesign = htmlData.design
+            props.onChange({
+                ...values.emailTemplate,
+                html: ['native_email', 'native_email_template'].includes(props.type)
+                    ? htmlData.html
+                    : escapeHTMLStringCurlies(htmlData.html),
+                text: textData.text,
+                design: htmlData.design,
+            })
         },
 
         setEmailTemplateValue: ({ name, value }) => {
@@ -531,6 +600,8 @@ export const emailTemplaterLogic = kea<emailTemplaterLogicType>([
 
             // Load the design into the editor if it's ready and has a design
             if (values.isEmailEditorReady && emailTemplateContent.design) {
+                cache.lastEditorDesign = emailTemplateContent.design
+                cache.designLoadedAt = Date.now()
                 values.emailEditorRef?.editor?.loadDesign(emailTemplateContent.design)
             }
         },
@@ -610,10 +681,23 @@ export const emailTemplaterLogic = kea<emailTemplaterLogicType>([
         },
     })),
 
-    propsChanged(({ actions, props }, oldProps) => {
+    propsChanged(({ actions, values, props, cache }, oldProps) => {
         if (props.value && !objectsEqual(props.value, oldProps.value)) {
             actions.resetEmailTemplate(props.value)
             autoRevealAdvancedFields(actions, props)
+
+            // Re-hydrate an already-open editor when the design changed externally (e.g. an AI or
+            // API edit reloaded the parent). lastEditorDesign tracks what the canvas itself holds,
+            // so the editor's own export echoing back through onChange never triggers a redraw.
+            if (
+                props.value.design &&
+                values.isEmailEditorReady &&
+                !objectsEqual(props.value.design, cache.lastEditorDesign)
+            ) {
+                cache.lastEditorDesign = props.value.design
+                cache.designLoadedAt = Date.now()
+                values.emailEditorRef?.editor?.loadDesign(props.value.design)
+            }
         }
     }),
 

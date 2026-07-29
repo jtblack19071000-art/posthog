@@ -56,23 +56,70 @@ function parseToonRecord(text: string): Record<string, unknown> | null {
  * anything unparseable (or empty) resolves to null so the widget falls back to the generic card.
  */
 export function parseToolOutputRecord(message: ToolCallMessage): Record<string, unknown> | null {
-    const direct = asRecord(message.rawOutput)
-    if (direct) {
+    return parseInvocationOutputRecord({ input: message.rawInput, output: message.rawOutput })
+}
+
+// Envelope metadata keys that may accompany the content blocks without disqualifying the shape.
+const MCP_ENVELOPE_META_KEYS = new Set(['isError', '_meta', 'structuredContent'])
+
+// A raw MCP result envelope, as ACP frames carry in `rawOutput` — the record itself is the encoded
+// text inside `{type: 'text', text}` blocks. Three observed shapes: the canonical
+// `{content: [...blocks], _meta?, isError?}`, a bare `[...blocks]` array from a partial update, and
+// a merge of the two where the stream's field-wise output merge left the blocks under numeric keys
+// (`{0: block, isError}`). Distinct from a domain record that happens to have a `content` field
+// (e.g. an email template), where `content` is an object, not an array of text blocks.
+function textFromMcpEnvelope(output: unknown): string | null {
+    let blocks: unknown[] | null = Array.isArray(output) ? output : null
+    const record = asRecord(output)
+    if (!blocks && record) {
+        if (Array.isArray(record.content)) {
+            blocks = record.content
+        } else {
+            const keys = Object.keys(record)
+            const numericKeys = keys.filter((key) => /^\d+$/.test(key))
+            if (numericKeys.length > 0 && keys.every((key) => /^\d+$/.test(key) || MCP_ENVELOPE_META_KEYS.has(key))) {
+                blocks = numericKeys.sort((a, b) => Number(a) - Number(b)).map((key) => record[key])
+            }
+        }
+    }
+    if (!blocks || blocks.length === 0) {
+        return null
+    }
+    const texts: string[] = []
+    for (const block of blocks) {
+        const text = asRecord(block)?.text
+        if (typeof text !== 'string') {
+            return null
+        }
+        texts.push(text)
+    }
+    return texts.join('\n')
+}
+
+/** Same contract as `parseToolOutputRecord`, for callers holding a raw `ToolInvocation` instead. */
+export function parseInvocationOutputRecord(invocation: {
+    input: Record<string, unknown>
+    output?: unknown
+}): Record<string, unknown> | null {
+    const direct = asRecord(invocation.output)
+    const text =
+        textFromMcpEnvelope(invocation.output) ?? (typeof invocation.output === 'string' ? invocation.output : null)
+    if (direct && text === null) {
         return direct
     }
-    if (typeof message.rawOutput !== 'string') {
+    if (text === null) {
         return null
     }
-    const text = message.rawOutput.trim()
-    if (!text) {
+    const trimmed = text.trim()
+    if (!trimmed) {
         return null
     }
-    const command = typeof message.rawInput.command === 'string' ? message.rawInput.command : ''
+    const command = typeof invocation.input.command === 'string' ? invocation.input.command : ''
     const { verb, rest } = parseExecCommand(command)
     const forceJson = verb === 'call' && parseExecCall(rest).forceJson
     const attempts = forceJson ? [parseJsonRecord, parseToonRecord] : [parseToonRecord, parseJsonRecord]
     for (const attempt of attempts) {
-        const record = attempt(text)
+        const record = attempt(trimmed)
         // decode('') and JSON '{}' both yield {}, which carries nothing a widget can render.
         if (record && Object.keys(record).length > 0) {
             return record

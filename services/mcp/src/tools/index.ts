@@ -18,6 +18,7 @@ import { GENERATED_TOOL_MAP } from './generated'
 import queryInsight from './insights/query'
 // Links (utility — builds canonical app URLs from the frontend's route table)
 import generateAppUrl from './links/generate-app-url'
+import navigateUser from './links/navigate-user'
 import loopsReview from './loops/loopsReview'
 // Notebooks (edit + cell tools are hand-written — generated CRUD lives in generated/notebooks.ts)
 import notebookAddCell from './notebooks/addCell'
@@ -89,6 +90,7 @@ export const TOOL_MAP: Record<string, () => ToolBase<ZodObjectAny>> = {
 
     // Links (utility — canonical app URLs so the model never hand-builds/mis-slugs entity links)
     'generate-app-url': generateAppUrl,
+    'navigate-user': navigateUser,
 
     // AI observability
     'get-llm-total-costs-for-project': getLLMCosts,
