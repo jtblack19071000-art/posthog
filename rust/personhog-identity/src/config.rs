@@ -7,10 +7,16 @@ pub struct Config {
     #[envconfig(default = "127.0.0.1:50055")]
     pub grpc_address: SocketAddr,
 
-    /// Primary database URL. All identity work (resolution and stub creation)
-    /// runs on the primary — the identity plane is synchronous with Postgres.
+    /// Primary database URL. Identity writes and strong resolution (the
+    /// get-or-create path) run on the primary — the identity plane is
+    /// synchronous with Postgres.
     #[envconfig(default = "postgres://posthog:posthog@localhost:5432/posthog")]
     pub primary_database_url: String,
+
+    /// Replica database URL, serving eventual-consistency resolution
+    /// (ResolveDistinctIds). Falls back to the primary URL when unset.
+    #[envconfig(default = "")]
+    pub replica_database_url: String,
 
     #[envconfig(default = "10")]
     pub max_pg_connections: u32,
@@ -102,6 +108,15 @@ impl Config {
         }
     }
 
+    /// The replica database URL, falling back to the primary when unset.
+    pub fn replica_database_url(&self) -> &str {
+        if self.replica_database_url.is_empty() {
+            &self.primary_database_url
+        } else {
+            &self.replica_database_url
+        }
+    }
+
     pub fn acquire_timeout(&self) -> Duration {
         Duration::from_secs(self.acquire_timeout_secs)
     }
@@ -147,6 +162,40 @@ impl Config {
             None
         } else {
             Some(Duration::from_secs(self.grpc_max_connection_age_secs))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    // An unset replica URL must resolve to the primary, not to the empty
+    // string: main.rs feeds this straight into pool creation, and it decides
+    // whether a second pool is built at all.
+    #[test]
+    fn replica_url_falls_back_to_the_primary_when_unset() {
+        let primary = "postgres://primary/persons";
+        let replica = "postgres://replica/persons";
+        for (configured, expected, shares_primary_pool) in [
+            (None, primary, true),
+            (Some(""), primary, true),
+            (Some(replica), replica, false),
+        ] {
+            let mut env =
+                HashMap::from([("PRIMARY_DATABASE_URL".to_string(), primary.to_string())]);
+            if let Some(configured) = configured {
+                env.insert("REPLICA_DATABASE_URL".to_string(), configured.to_string());
+            }
+
+            let config: Config = Envconfig::init_from_hashmap(&env).unwrap();
+            assert_eq!(config.replica_database_url(), expected, "{configured:?}");
+            assert_eq!(
+                config.replica_database_url() == config.primary_database_url,
+                shares_primary_pool,
+                "{configured:?}"
+            );
         }
     }
 }
