@@ -93,7 +93,7 @@ export const LogsAlertsCreateBody = /* @__PURE__ */ zod.object({
                                 type: zod.enum(['AND', 'OR']),
                                 values: zod.array(
                                     zod.union([
-                                        zod.unknown(),
+                                        zod.json(),
                                         zod.object({
                                             key: zod.string(),
                                             label: zod.union([zod.string(), zod.null()]).optional(),
@@ -1371,7 +1371,7 @@ export const LogsAlertsPartialUpdateBody = /* @__PURE__ */ zod.object({
                                 type: zod.enum(['AND', 'OR']),
                                 values: zod.array(
                                     zod.union([
-                                        zod.unknown(),
+                                        zod.json(),
                                         zod.object({
                                             key: zod.string(),
                                             label: zod.union([zod.string(), zod.null()]).optional(),
@@ -2711,7 +2711,7 @@ export const LogsAlertsSimulateCreateBody = /* @__PURE__ */ zod.object({
                                 type: zod.enum(['AND', 'OR']),
                                 values: zod.array(
                                     zod.union([
-                                        zod.unknown(),
+                                        zod.json(),
                                         zod.object({
                                             key: zod.string(),
                                             label: zod.union([zod.string(), zod.null()]).optional(),
@@ -3985,7 +3985,7 @@ export const LogsAttributesRetrieveQueryParams = /* @__PURE__ */ zod.object({
                         'Comparison operator.\n\n\* `exact` - exact\n\* `is_not` - is_not\n\* `icontains` - icontains\n\* `not_icontains` - not_icontains\n\* `regex` - regex\n\* `not_regex` - not_regex\n\* `gt` - gt\n\* `lt` - lt\n\* `is_date_exact` - is_date_exact\n\* `is_date_before` - is_date_before\n\* `is_date_after` - is_date_after\n\* `is_set` - is_set\n\* `is_not_set` - is_not_set'
                     ),
                 value: zod
-                    .unknown()
+                    .json()
                     .optional()
                     .describe(
                         'Value to compare against. String, number, or array of strings. Omit for is_set\/is_not_set operators.'
@@ -4095,7 +4095,7 @@ export const LogsCountCreateBody = /* @__PURE__ */ zod.object({
                                 'Comparison operator.\n\n\* `exact` - exact\n\* `is_not` - is_not\n\* `icontains` - icontains\n\* `not_icontains` - not_icontains\n\* `regex` - regex\n\* `not_regex` - not_regex\n\* `gt` - gt\n\* `lt` - lt\n\* `is_date_exact` - is_date_exact\n\* `is_date_before` - is_date_before\n\* `is_date_after` - is_date_after\n\* `is_set` - is_set\n\* `is_not_set` - is_not_set'
                             ),
                         value: zod
-                            .unknown()
+                            .json()
                             .optional()
                             .describe(
                                 'Value to compare against. String, number, or array of strings. Omit for is_set\/is_not_set operators.'
@@ -4204,7 +4204,7 @@ export const LogsCountRangesCreateBody = /* @__PURE__ */ zod.object({
                                 'Comparison operator.\n\n\* `exact` - exact\n\* `is_not` - is_not\n\* `icontains` - icontains\n\* `not_icontains` - not_icontains\n\* `regex` - regex\n\* `not_regex` - not_regex\n\* `gt` - gt\n\* `lt` - lt\n\* `is_date_exact` - is_date_exact\n\* `is_date_before` - is_date_before\n\* `is_date_after` - is_date_after\n\* `is_set` - is_set\n\* `is_not_set` - is_not_set'
                             ),
                         value: zod
-                            .unknown()
+                            .json()
                             .optional()
                             .describe(
                                 'Value to compare against. String, number, or array of strings. Omit for is_set\/is_not_set operators.'
@@ -4320,7 +4320,7 @@ export const LogsFacetValuesCreateBody = /* @__PURE__ */ zod.object({
                                 'Comparison operator.\n\n\* `exact` - exact\n\* `is_not` - is_not\n\* `icontains` - icontains\n\* `not_icontains` - not_icontains\n\* `regex` - regex\n\* `not_regex` - not_regex\n\* `gt` - gt\n\* `lt` - lt\n\* `is_date_exact` - is_date_exact\n\* `is_date_before` - is_date_before\n\* `is_date_after` - is_date_after\n\* `is_set` - is_set\n\* `is_not_set` - is_not_set'
                             ),
                         value: zod
-                            .unknown()
+                            .json()
                             .optional()
                             .describe(
                                 'Value to compare against. String, number, or array of strings. Omit for is_set\/is_not_set operators.'
@@ -4416,7 +4416,7 @@ export const LogsPatternsCreateBody = /* @__PURE__ */ zod.object({
                                 'Comparison operator.\n\n\* `exact` - exact\n\* `is_not` - is_not\n\* `icontains` - icontains\n\* `not_icontains` - not_icontains\n\* `regex` - regex\n\* `not_regex` - not_regex\n\* `gt` - gt\n\* `lt` - lt\n\* `is_date_exact` - is_date_exact\n\* `is_date_before` - is_date_before\n\* `is_date_after` - is_date_after\n\* `is_set` - is_set\n\* `is_not_set` - is_not_set'
                             ),
                         value: zod
-                            .unknown()
+                            .json()
                             .optional()
                             .describe(
                                 'Value to compare against. String, number, or array of strings. Omit for is_set\/is_not_set operators.'
@@ -4506,7 +4506,7 @@ export const LogsPatternsDiffCreateBody = /* @__PURE__ */ zod.object({
                                 'Comparison operator.\n\n\* `exact` - exact\n\* `is_not` - is_not\n\* `icontains` - icontains\n\* `not_icontains` - not_icontains\n\* `regex` - regex\n\* `not_regex` - not_regex\n\* `gt` - gt\n\* `lt` - lt\n\* `is_date_exact` - is_date_exact\n\* `is_date_before` - is_date_before\n\* `is_date_after` - is_date_after\n\* `is_set` - is_set\n\* `is_not_set` - is_not_set'
                             ),
                         value: zod
-                            .unknown()
+                            .json()
                             .optional()
                             .describe(
                                 'Value to compare against. String, number, or array of strings. Omit for is_set\/is_not_set operators.'
@@ -4630,7 +4630,7 @@ export const LogsQueryCreateBody = /* @__PURE__ */ zod.object({
                                 'Comparison operator.\n\n\* `exact` - exact\n\* `is_not` - is_not\n\* `icontains` - icontains\n\* `not_icontains` - not_icontains\n\* `regex` - regex\n\* `not_regex` - not_regex\n\* `gt` - gt\n\* `lt` - lt\n\* `is_date_exact` - is_date_exact\n\* `is_date_before` - is_date_before\n\* `is_date_after` - is_date_after\n\* `is_set` - is_set\n\* `is_not_set` - is_not_set'
                             ),
                         value: zod
-                            .unknown()
+                            .json()
                             .optional()
                             .describe(
                                 'Value to compare against. String, number, or array of strings. Omit for is_set\/is_not_set operators.'
@@ -4743,7 +4743,7 @@ export const LogsServicesCreateBody = /* @__PURE__ */ zod.object({
                                 'Comparison operator.\n\n\* `exact` - exact\n\* `is_not` - is_not\n\* `icontains` - icontains\n\* `not_icontains` - not_icontains\n\* `regex` - regex\n\* `not_regex` - not_regex\n\* `gt` - gt\n\* `lt` - lt\n\* `is_date_exact` - is_date_exact\n\* `is_date_before` - is_date_before\n\* `is_date_after` - is_date_after\n\* `is_set` - is_set\n\* `is_not_set` - is_not_set'
                             ),
                         value: zod
-                            .unknown()
+                            .json()
                             .optional()
                             .describe(
                                 'Value to compare against. String, number, or array of strings. Omit for is_set\/is_not_set operators.'
@@ -4840,7 +4840,7 @@ export const LogsSparklineCreateBody = /* @__PURE__ */ zod.object({
                                 'Comparison operator.\n\n\* `exact` - exact\n\* `is_not` - is_not\n\* `icontains` - icontains\n\* `not_icontains` - not_icontains\n\* `regex` - regex\n\* `not_regex` - not_regex\n\* `gt` - gt\n\* `lt` - lt\n\* `is_date_exact` - is_date_exact\n\* `is_date_before` - is_date_before\n\* `is_date_after` - is_date_after\n\* `is_set` - is_set\n\* `is_not_set` - is_not_set'
                             ),
                         value: zod
-                            .unknown()
+                            .json()
                             .optional()
                             .describe(
                                 'Value to compare against. String, number, or array of strings. Omit for is_set\/is_not_set operators.'
@@ -4938,7 +4938,7 @@ export const LogsValuesRetrieveQueryParams = /* @__PURE__ */ zod.object({
                         'Comparison operator.\n\n\* `exact` - exact\n\* `is_not` - is_not\n\* `icontains` - icontains\n\* `not_icontains` - not_icontains\n\* `regex` - regex\n\* `not_regex` - not_regex\n\* `gt` - gt\n\* `lt` - lt\n\* `is_date_exact` - is_date_exact\n\* `is_date_before` - is_date_before\n\* `is_date_after` - is_date_after\n\* `is_set` - is_set\n\* `is_not_set` - is_not_set'
                     ),
                 value: zod
-                    .unknown()
+                    .json()
                     .optional()
                     .describe(
                         'Value to compare against. String, number, or array of strings. Omit for is_set\/is_not_set operators.'

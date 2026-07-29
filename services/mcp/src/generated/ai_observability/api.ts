@@ -224,7 +224,7 @@ export const EvaluationsCreateBody = /* @__PURE__ */ zod.object({
                             'Percentage (0-100) of matching events to sample for this evaluation. Defaults to 100.'
                         ),
                     properties: zod
-                        .array(zod.record(zod.string(), zod.unknown()))
+                        .array(zod.record(zod.string(), zod.json()))
                         .optional()
                         .describe(
                             'Property filters (event or person) that scope which generations match this condition set.'
@@ -436,7 +436,7 @@ export const EvaluationsPartialUpdateBody = /* @__PURE__ */ zod.object({
                             'Percentage (0-100) of matching events to sample for this evaluation. Defaults to 100.'
                         ),
                     properties: zod
-                        .array(zod.record(zod.string(), zod.unknown()))
+                        .array(zod.record(zod.string(), zod.json()))
                         .optional()
                         .describe(
                             'Property filters (event or person) that scope which generations match this condition set.'
@@ -581,7 +581,7 @@ export const EvaluationsTestHogCreateBody = /* @__PURE__ */ zod.object({
         .default(evaluationsTestHogCreateBodyAllowsNaDefault)
         .describe('Whether the evaluation can return N\/A for non-applicable generations.'),
     conditions: zod
-        .array(zod.record(zod.string(), zod.unknown()))
+        .array(zod.record(zod.string(), zod.json()))
         .optional()
         .describe('Optional trigger conditions to filter which events are sampled.'),
     target: zod
@@ -628,7 +628,7 @@ export const LlmAnalyticsClusteringConfigSetEventFiltersCreateParams = /* @__PUR
 
 export const LlmAnalyticsClusteringConfigSetEventFiltersCreateBody = /* @__PURE__ */ zod.object({
     event_filters: zod
-        .array(zod.record(zod.string(), zod.unknown()))
+        .array(zod.record(zod.string(), zod.json()))
         .describe(
             'PostHog property filters to save for automated clustering jobs. Pass an empty array to clear filters.'
         ),
@@ -668,7 +668,7 @@ export const LlmAnalyticsClusteringJobsCreateBody = /* @__PURE__ */ zod.object({
     analysis_level: zod
         .enum(['trace', 'generation', 'evaluation'])
         .describe('\* `trace` - trace\n\* `generation` - generation\n\* `evaluation` - evaluation'),
-    event_filters: zod.unknown().optional(),
+    event_filters: zod.json().optional(),
     enabled: zod.boolean().optional(),
 })
 
@@ -704,7 +704,7 @@ export const LlmAnalyticsClusteringJobsPartialUpdateBody = /* @__PURE__ */ zod.o
         .enum(['trace', 'generation', 'evaluation'])
         .optional()
         .describe('\* `trace` - trace\n\* `generation` - generation\n\* `evaluation` - evaluation'),
-    event_filters: zod.unknown().optional(),
+    event_filters: zod.json().optional(),
     enabled: zod.boolean().optional(),
 })
 
@@ -805,7 +805,7 @@ export const LlmAnalyticsEvaluationReportsCreateBody = /* @__PURE__ */ zod.objec
             "RFC 5545 recurrence rule string for scheduled reports. Only daily and weekly cadences are supported: use 'FREQ=DAILY' or 'FREQ=WEEKLY;BYDAY=MO,FR'. Required when frequency is 'scheduled'; ignored otherwise."
         ),
     delivery_targets: zod
-        .unknown()
+        .json()
         .optional()
         .describe(
             "List of delivery targets. Each entry is either {type: 'email', value: 'user@example.com'} or {type: 'slack', integration_id: <int>, channel: '<channel>'}. Slack integration_id must belong to this team."
@@ -899,7 +899,7 @@ export const LlmAnalyticsEvaluationReportsPartialUpdateBody = /* @__PURE__ */ zo
             "RFC 5545 recurrence rule string for scheduled reports. Only daily and weekly cadences are supported: use 'FREQ=DAILY' or 'FREQ=WEEKLY;BYDAY=MO,FR'. Required when frequency is 'scheduled'; ignored otherwise."
         ),
     delivery_targets: zod
-        .unknown()
+        .json()
         .optional()
         .describe(
             "List of delivery targets. Each entry is either {type: 'email', value: 'user@example.com'} or {type: 'slack', integration_id: <int>, channel: '<channel>'}. Slack integration_id must belong to this team."
@@ -1473,7 +1473,7 @@ export const LlmAnalyticsSummarizationCreateBody = /* @__PURE__ */ zod.object({
             "Summary detail level: 'minimal' for 3-5 points, 'detailed' for 5-10 points\n\n\* `minimal` - minimal\n\* `detailed` - detailed"
         ),
     data: zod
-        .unknown()
+        .json()
         .optional()
         .describe(
             'Data to summarize. For traces: {trace, hierarchy}. For events: {event}. Not required when using trace_id or generation_id.'
@@ -1696,7 +1696,7 @@ export const LlmPromptsCreateBody = /* @__PURE__ */ zod.object({
         .string()
         .max(llmPromptsCreateBodyNameMax)
         .describe('Unique prompt name using letters, numbers, hyphens, and underscores only.'),
-    prompt: zod.unknown().describe('Prompt payload as JSON or string data.'),
+    prompt: zod.json().describe('Prompt payload as JSON or string data.'),
     version_description: zod
         .string()
         .max(llmPromptsCreateBodyVersionDescriptionMax)
@@ -1755,7 +1755,7 @@ export const llmPromptsNamePartialUpdateBodyVersionDescriptionMax = 400
 
 export const LlmPromptsNamePartialUpdateBody = /* @__PURE__ */ zod.object({
     prompt: zod
-        .unknown()
+        .json()
         .optional()
         .describe('Full prompt payload to publish as a new version. Mutually exclusive with edits.'),
     edits: zod
@@ -1963,7 +1963,7 @@ export const TaggersCreateBody = /* @__PURE__ */ zod.object({
                     .default(taggersCreateBodyConditionsItemRolloutPercentageDefault)
                     .describe('Percentage of matching events to apply this condition to'),
                 properties: zod
-                    .array(zod.record(zod.string(), zod.unknown()))
+                    .array(zod.record(zod.string(), zod.json()))
                     .optional()
                     .describe('Property filters that scope when this condition fires'),
             })
