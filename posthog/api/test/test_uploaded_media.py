@@ -84,19 +84,6 @@ class TestMediaAPI(APIBaseTest):
                 )
                 self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED, response.json())
 
-    def test_rejects_non_image_file_type(self) -> None:
-        fake_file = SimpleUploadedFile(name="test_image.jpg", content=b"a fake image", content_type="text/csv")
-        response = self.client.post(
-            f"/api/projects/{self.team.id}/uploaded_media",
-            {"image": fake_file},
-            format="multipart",
-        )
-        self.assertEqual(
-            response.status_code,
-            status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
-            response.json(),
-        )
-
     def test_rejects_file_manually_crafted_to_start_with_image_magic_bytes(self) -> None:
         with open(get_path_to("file-masquerading-as-a.gif"), "rb") as image:
             response = self.client.post(
@@ -107,6 +94,85 @@ class TestMediaAPI(APIBaseTest):
             self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST, response.json())
 
             assert UploadedMedia.objects.count() == 0
+
+    def test_accepts_pdf_and_serves_it_as_a_download(self) -> None:
+        with self.settings(OBJECT_STORAGE_ENABLED=True, OBJECT_STORAGE_MEDIA_UPLOADS_FOLDER=TEST_BUCKET):
+            pdf = SimpleUploadedFile(name="invoice.pdf", content=b"%PDF-1.4 fake body", content_type="application/pdf")
+            response = self.client.post(
+                f"/api/projects/{self.team.id}/uploaded_media",
+                {"image": pdf},
+                format="multipart",
+            )
+            self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.json())
+            media_location = response.json()["image_location"]
+
+            self.client.logout()
+            download_response = self.client.get(media_location)
+
+        assert download_response.status_code == status.HTTP_200_OK
+        # PDFs are never inline-safe, so they must be served as an opaque download.
+        assert download_response.headers["Content-Type"].startswith("application/octet-stream")
+        assert download_response.headers.get("Content-Disposition", "").startswith("attachment")
+
+    def test_rejects_pdf_content_type_without_pdf_magic_bytes(self) -> None:
+        with self.settings(OBJECT_STORAGE_ENABLED=True, OBJECT_STORAGE_MEDIA_UPLOADS_FOLDER=TEST_BUCKET):
+            spoofed = SimpleUploadedFile(
+                name="evil.pdf", content=b"<html>not a pdf</html>", content_type="application/pdf"
+            )
+            response = self.client.post(
+                f"/api/projects/{self.team.id}/uploaded_media",
+                {"image": spoofed},
+                format="multipart",
+            )
+            self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST, response.json())
+            assert UploadedMedia.objects.count() == 0
+
+    @parameterized.expand(
+        [
+            ("plain_text", "notes.txt", "text/plain"),
+            ("markdown", "README.md", "text/markdown"),
+            ("csv", "export.csv", "text/csv"),
+        ]
+    )
+    def test_accepts_safe_text_types_and_serves_them_as_downloads(
+        self, _name: str, file_name: str, content_type: str
+    ) -> None:
+        with self.settings(OBJECT_STORAGE_ENABLED=True, OBJECT_STORAGE_MEDIA_UPLOADS_FOLDER=TEST_BUCKET):
+            text_file = SimpleUploadedFile(name=file_name, content=b"col_a,col_b\n1,2\n", content_type=content_type)
+            response = self.client.post(
+                f"/api/projects/{self.team.id}/uploaded_media",
+                {"image": text_file},
+                format="multipart",
+            )
+            self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.json())
+            media_location = response.json()["image_location"]
+
+            self.client.logout()
+            download_response = self.client.get(media_location)
+
+        assert download_response.status_code == status.HTTP_200_OK
+        assert download_response.headers["Content-Type"].startswith("application/octet-stream")
+        assert download_response.headers.get("Content-Disposition", "").startswith("attachment")
+
+    @parameterized.expand(
+        [
+            ("html", "text/html"),
+            ("xml", "application/xml"),
+            ("executable", "application/x-msdownload"),
+            ("javascript", "application/javascript"),
+        ]
+    )
+    def test_rejects_types_outside_the_safe_allowlist(self, _name: str, content_type: str) -> None:
+        # The allowlist is the point: types that turn a download into a foot-gun stay blocked.
+        # (SVG is image/* so it goes through the stricter image validator instead.)
+        harmful = SimpleUploadedFile(name="payload", content=b"whatever", content_type=content_type)
+        response = self.client.post(
+            f"/api/projects/{self.team.id}/uploaded_media",
+            {"image": harmful},
+            format="multipart",
+        )
+        self.assertEqual(response.status_code, status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, response.json())
+        assert UploadedMedia.objects.count() == 0
 
     def test_made_up_id_is_404(self) -> None:
         response = self.client.get(f"/uploaded_media/{UUIDT()}")
