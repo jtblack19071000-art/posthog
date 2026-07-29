@@ -317,7 +317,24 @@ class TestUtils(BaseTest):
             ("needle is whitespace", ["http://localhost"], "    ", False),
             ("needle is absent", ["http://localhost"], None, False),
             ("single element matches", ["http://localhost"], "http://localhost:8123", True),
-            ("single element matches but is url encoded", ["http://localhost"], "http%3A%2F%2Flocalhost:8123", True),
+            # A needle encoded whole has no authority to judge, so it is decoded once and the
+            # decoded form is both validated and redirected to. See #23504.
+            ("fully encoded needle is decoded", ["http://localhost"], "http%3A%2F%2Flocalhost:8123", True),
+            (
+                "fully encoded needle still has to match the allowlist",
+                ["http://localhost"],
+                "http%3A%2F%2Fevil.example",
+                False,
+            ),
+            # The decode only applies when there is no authority. A needle that already parses to a
+            # host is judged as-is, so a percent-encoded authority terminator cannot smuggle one in.
+            (
+                "encoded terminator in an authority is not decoded",
+                ["https://localhost"],
+                "https://localhost%2F@evil.example/",
+                False,
+            ),
+            ("url encoded dot in host", ["https://example.com"], "https://example%2Ecom/", False),
             ("multi element matches", ["http://localhost", "http://posthog.com"], "http://localhost:8123", True),
             ("scheme should be ignored", ["ftp://localhost"], "https://localhost:8123", True),
             ("needle is not in allowlist", ["http://localhost"], "http://posthog.com:8123", False),
@@ -331,6 +348,30 @@ class TestUtils(BaseTest):
                 ["https://example.com"],
                 "https://www.other.com",
                 False,
+            ),
+            (
+                "encoded slash terminates the authority early",
+                ["https://example.com"],
+                "https://example.com%2F@evil.test/",
+                False,
+            ),
+            (
+                "encoded question mark terminates the authority early",
+                ["https://example.com"],
+                "https://example.com%3F@evil.test/",
+                False,
+            ),
+            (
+                "encoded hash terminates the authority early",
+                ["https://example.com"],
+                "https://example.com%23@evil.test/",
+                False,
+            ),
+            (
+                "encoded characters outside the authority are ignored",
+                ["https://example.com"],
+                "https://example.com/inbox?to=someone%40evil.test",
+                True,
             ),
         ]
     )
