@@ -312,6 +312,10 @@ export interface alertWizardLogicMeta {
     __keaTypeGenInternalSelectorTypes: {
         availableDestinations: (allDestinations: WizardDestination[]) => WizardDestination[]
         usedDestinationKeys: (existingAlerts: HogFunctionType[], allDestinations: WizardDestination[]) => Set<string>
+        availableDestinations: (
+            selectedTriggerKey: HogFunctionSubTemplateIdType | null,
+            allDestinations: WizardDestination[]
+        ) => WizardDestination[]
         sortedDestinations: (
             usedDestinationKeys: Set<string>,
             availableDestinations: WizardDestination[]
@@ -515,6 +519,26 @@ export const alertWizardLogic = kea<alertWizardLogicType>([
                     }
                 }
                 return used
+            },
+        ],
+
+        // Destinations that actually have a sub-template for the active trigger. When a
+        // trigger is already chosen (the recommendation entry point presets it and skips
+        // the Trigger step), showing an unsupported channel leads to a dead-end
+        // "Template not found for this combination" toast on submit — so filter it out.
+        // With no trigger selected yet (normal flow, Destination step first), show all.
+        availableDestinations: [
+            (s) => [s.selectedTriggerKey, s.allDestinations],
+            (
+                selectedTriggerKey: HogFunctionSubTemplateIdType | null,
+                allDestinations: WizardDestination[]
+            ): WizardDestination[] => {
+                if (!selectedTriggerKey) {
+                    return allDestinations
+                }
+                return allDestinations.filter((destination) =>
+                    hasSubTemplateForDestination(selectedTriggerKey, destination)
+                )
             },
         ],
 
