@@ -781,6 +781,638 @@ describe.each(['postgres-v2' as const, 'postgres' as const])('Workflows E2E (%s)
         })
     })
 
+    // Pre-existing gap, reproduced here so it isn't mistaken for fallout from removing the poll:
+    // a batch/manual invocation carries a person_id but no distinct_id, and a merge deletes the
+    // losing person row. person-based waits on such a run can never advance again — polling does not
+    // rescue them, because every re-check resolves no person at all.
+    describe('wait_until_condition: batch run whose person is merged away', () => {
+        const personUuid = 'aaaaaaaa-0000-4000-8000-000000000001'
+
+        const personWithUuid = (uuid: string, properties: Record<string, string>): any => ({
+            id: '1',
+            uuid,
+            team_id: team.id,
+            properties,
+            properties_last_updated_at: {},
+            properties_last_operation: null,
+            created_at: DateTime.utc(),
+            version: 1,
+            is_identified: true,
+            is_user_id: null,
+            last_seen_at: null,
+        })
+
+        // Matches only if the person resolves and carries plan=enterprise. The survivor would.
+        const planCondition = {
+            bytecode: ['_H', 1, 32, 'enterprise', 32, 'plan', 32, 'properties', 32, 'person', 1, 3, 11],
+            properties: [{ key: 'plan', value: 'enterprise', type: 'person', operator: 'exact' }],
+        }
+
+        it('never advances once the person row is gone, poll or no poll', async () => {
+            const flow = await createWorkflowFlow({
+                actions: {
+                    trigger: trigger(),
+                    wait_condition: {
+                        type: 'wait_until_condition',
+                        config: { condition: { filters: planCondition }, max_wait_duration: '20d' },
+                    },
+                    function_1: fetchAction('https://example.com/plan-matched'),
+                    exit: exitAction(),
+                },
+                edges: [
+                    { from: 'trigger', to: 'wait_condition', type: 'continue' },
+                    { from: 'wait_condition', to: 'function_1', type: 'branch', index: 0 },
+                    { from: 'wait_condition', to: 'exit', type: 'continue' },
+                    { from: 'function_1', to: 'exit', type: 'continue' },
+                ],
+            })
+
+            // Pre-merge: the person exists but doesn't match yet, so the run parks.
+            mockPersonRepo.fetchPersonsByPersonIds.mockResolvedValue([
+                { ...personWithUuid(personUuid, { plan: 'free' }) },
+            ])
+            await triggerBatchWorkflow(flow, personUuid)
+            await waitForExpect(async () => {
+                const jobs = await queryCyclotronJobs()
+                expect(jobs.some((j: any) => j.status === 'available' && new Date(j.scheduled) > new Date())).toBe(true)
+            }, 5000)
+
+            // The merge lands: distinct_ids move to the survivor and this person row is deleted. The
+            // parked run still references the dead id, and fetchPersonsByPersonIds has no override
+            // join, so it resolves nothing. The survivor is on enterprise — the condition *should*
+            // match — but the run can't see them.
+            mockPersonRepo.fetchPersonsByPersonIds.mockResolvedValue([])
+            mockPersonRepo.fetchPersonsByDistinctIds.mockResolvedValue([])
+            ;(hogflowWorker as any).personsManager.clear()
+
+            // Simulate every poll re-check the backstop would ever perform.
+            for (let i = 0; i < 3; i++) {
+                await cyclotronPool.query(
+                    `UPDATE cyclotron_jobs SET scheduled = NOW() WHERE ${statusColumn} = 'available' AND scheduled > NOW()`
+                )
+                await waitForExpect(async () => {
+                    const jobs = await queryCyclotronJobs()
+                    expect(jobs.some((j: any) => j.status === 'available' && new Date(j.scheduled) > new Date())).toBe(
+                        true
+                    )
+                }, 5000)
+            }
+
+            // Re-parked every time, never advanced. Polling is not what was keeping this alive.
+            expect(mockFetch).not.toHaveBeenCalled()
+        })
+    })
+
+    // The two live prod-eu waits that depend on the poll today, rebuilt here from the exact bytecode
+    // Django compiles for them, and compressed so their condition flips a few seconds out instead of
+    // days. Each is run twice: once as it exists now (polling, no plan) and once as it will exist
+    // (scheduled, no polling), and both must actually reach the step after the wait.
+    describe('wait_until_condition: production waits, with and without the poll', () => {
+        const PROD_WAITS = [
+            {
+                name: 'trial reminder — fires a day before a stored expiry',
+                condition: [
+                    '_H',
+                    1,
+                    33,
+                    86400,
+                    32,
+                    'trial_reminder_days',
+                    32,
+                    'properties',
+                    32,
+                    'person',
+                    1,
+                    3,
+                    2,
+                    'toInt',
+                    1,
+                    33,
+                    1,
+                    2,
+                    'coalesce',
+                    2,
+                    8,
+                    32,
+                    'trial_expiration_at',
+                    32,
+                    'properties',
+                    32,
+                    'person',
+                    1,
+                    3,
+                    2,
+                    'toDateTime',
+                    1,
+                    2,
+                    'toUnixTimestamp',
+                    1,
+                    7,
+                    2,
+                    'now',
+                    0,
+                    2,
+                    'toUnixTimestamp',
+                    1,
+                    14,
+                ],
+                timer: [
+                    '_H',
+                    1,
+                    33,
+                    86400,
+                    32,
+                    'trial_reminder_days',
+                    32,
+                    'properties',
+                    32,
+                    'person',
+                    1,
+                    3,
+                    2,
+                    'toInt',
+                    1,
+                    33,
+                    1,
+                    2,
+                    'coalesce',
+                    2,
+                    8,
+                    32,
+                    'trial_expiration_at',
+                    32,
+                    'properties',
+                    32,
+                    'person',
+                    1,
+                    3,
+                    2,
+                    'toDateTime',
+                    1,
+                    2,
+                    'toUnixTimestamp',
+                    1,
+                    7,
+                    2,
+                    'fromUnixTimestamp',
+                    1,
+                ],
+                // Expiry one day and three seconds out with the default one day of notice, so the
+                // condition flips three seconds from now — the real shape, on a testable horizon.
+                properties: () => ({ trial_expiration_at: DateTime.utc().plus({ days: 1, seconds: 3 }).toISO()! }),
+            },
+            {
+                name: 'coupon nudge — fires 14 days after last activity',
+                condition: [
+                    '_H',
+                    1,
+                    33,
+                    14,
+                    32,
+                    'day',
+                    32,
+                    'last_seen_at',
+                    32,
+                    'properties',
+                    32,
+                    'person',
+                    1,
+                    3,
+                    2,
+                    'toDateTime',
+                    1,
+                    2,
+                    'now',
+                    0,
+                    2,
+                    'dateDiff',
+                    3,
+                    14,
+                ],
+                timer: [
+                    '_H',
+                    1,
+                    32,
+                    'day',
+                    33,
+                    14,
+                    32,
+                    'last_seen_at',
+                    32,
+                    'properties',
+                    32,
+                    'person',
+                    1,
+                    3,
+                    2,
+                    'toDateTime',
+                    1,
+                    2,
+                    'dateAdd',
+                    3,
+                ],
+                properties: () => ({ last_seen_at: DateTime.utc().minus({ days: 14 }).plus({ seconds: 3 }).toISO()! }),
+            },
+        ]
+
+        const personRow = (properties: Record<string, string>): any => ({
+            id: '1',
+            uuid: 'uuid',
+            team_id: team.id,
+            properties,
+            properties_last_updated_at: {},
+            properties_last_operation: null,
+            created_at: DateTime.utc(),
+            version: 1,
+            is_identified: true,
+            is_user_id: null,
+            last_seen_at: null,
+            distinct_id: 'distinct_id',
+        })
+
+        const parkedSeconds = async (): Promise<number> => {
+            let seconds = 0
+            await waitForExpect(async () => {
+                const parked = (await queryCyclotronJobs()).filter(
+                    (j: any) => j.status === 'available' && new Date(j.scheduled) > new Date()
+                )
+                expect(parked.length).toBe(1)
+                seconds = (new Date(parked[0].scheduled).getTime() - Date.now()) / 1000
+            }, 5000)
+            return seconds
+        }
+
+        const buildWait = async (w: (typeof PROD_WAITS)[number], wakePlan: any): Promise<void> => {
+            await createWorkflow({
+                actions: {
+                    trigger: trigger(),
+                    wait_condition: {
+                        type: 'wait_until_condition',
+                        config: {
+                            condition: { filters: { bytecode: w.condition, properties: [{ type: 'hogql' }] } },
+                            max_wait_duration: '20d',
+                            ...(wakePlan ? { wake_plan: wakePlan } : {}),
+                        },
+                    },
+                    function_1: fetchAction('https://example.com/wait-satisfied'),
+                    exit: exitAction(),
+                },
+                edges: [
+                    { from: 'trigger', to: 'wait_condition', type: 'continue' },
+                    { from: 'wait_condition', to: 'function_1', type: 'branch', index: 0 },
+                    { from: 'wait_condition', to: 'exit', type: 'continue' },
+                    { from: 'function_1', to: 'exit', type: 'continue' },
+                ],
+            })
+            mockPersonRepo.fetchPersonsByDistinctIds.mockResolvedValue([personRow(w.properties())])
+        }
+
+        it.each(PROD_WAITS.map((w) => [w.name, w] as const))('today, polling advances it: %s', async (_name, w) => {
+            // Baseline. No plan, so the wait re-parks on the cap and only a re-check can advance it.
+            await buildWait(w, null)
+            await triggerWorkflow(createGlobals())
+
+            // Parked, nothing run yet: the condition was false when the run arrived.
+            expect(await parkedSeconds()).toBeGreaterThan(9 * 60)
+            expect(mockFetch).not.toHaveBeenCalled()
+
+            // Let the condition come true, then stand in for the next poll re-check.
+            await new Promise((r) => setTimeout(r, 3500))
+            await cyclotronPool.query(
+                `UPDATE cyclotron_jobs SET scheduled = NOW() WHERE ${statusColumn} = 'available' AND scheduled > NOW()`
+            )
+
+            await waitForExpect(() => {
+                expect(mockFetch).toHaveBeenCalledWith('https://example.com/wait-satisfied', expect.anything())
+            }, 10000)
+        })
+
+        it.each(PROD_WAITS.map((w) => [w.name, w] as const))(
+            'after the change, it fires on its own with no poll: %s',
+            async (_name, w) => {
+                // The same wait carrying the plan Django will derive for it. Nothing here pulls the job
+                // forward — if it runs, the engine scheduled it to the right instant and woke itself.
+                await buildWait(w, { streams: ['person'], timers: [w.timer] })
+                await triggerWorkflow(createGlobals())
+
+                // Parked seconds out rather than on the cap: scheduled, not polled.
+                const seconds = await parkedSeconds()
+                expect(seconds).toBeLessThan(60)
+                expect(mockFetch).not.toHaveBeenCalled()
+
+                await waitForExpect(() => {
+                    expect(mockFetch).toHaveBeenCalledWith('https://example.com/wait-satisfied', expect.anything())
+                }, 15000)
+            }
+        )
+    })
+
+    describe('wait_until_condition: wake plan parks to the computed instant', () => {
+        // Verbatim output of the save-time analyzer for team 84676's live condition
+        // (`now() >= trial_expiration_at - coalesce(trial_reminder_days, 1) days`) — the flow that
+        // depends on the 10-minute poll in production today.
+        const trialTimer = [
+            '_H',
+            1,
+            33,
+            86400,
+            32,
+            'trial_reminder_days',
+            32,
+            'properties',
+            32,
+            'person',
+            1,
+            3,
+            2,
+            'toInt',
+            1,
+            33,
+            1,
+            2,
+            'coalesce',
+            2,
+            8,
+            32,
+            'trial_expiration_at',
+            32,
+            'properties',
+            32,
+            'person',
+            1,
+            3,
+            2,
+            'toDateTime',
+            1,
+            2,
+            'toUnixTimestamp',
+            1,
+            7,
+            2,
+            'fromUnixTimestamp',
+            1,
+        ]
+
+        const personWith = (properties: Record<string, string>): any => ({
+            id: '1',
+            uuid: 'uuid',
+            team_id: team.id,
+            properties,
+            properties_last_updated_at: {},
+            properties_last_operation: null,
+            created_at: DateTime.utc(),
+            version: 1,
+            is_identified: true,
+            is_user_id: null,
+            last_seen_at: null,
+            distinct_id: 'distinct_id',
+        })
+
+        const createTrialWorkflow = (wakePlan: Record<string, any>): Promise<string> =>
+            createWorkflow({
+                actions: {
+                    trigger: trigger(),
+                    wait_condition: {
+                        type: 'wait_until_condition',
+                        config: {
+                            // Never matches on entry, so the wait parks and we can inspect its schedule.
+                            condition: { filters: HOG_FILTERS_EXAMPLES.elements_text_filter.filters },
+                            max_wait_duration: '20d',
+                            wake_plan: wakePlan,
+                        },
+                    },
+                    function_1: fetchAction('https://example.com/after-wait'),
+                    exit: exitAction(),
+                },
+                edges: [
+                    { from: 'trigger', to: 'wait_condition', type: 'continue' },
+                    { from: 'wait_condition', to: 'exit', type: 'branch', index: 0 },
+                    { from: 'wait_condition', to: 'function_1', type: 'continue' },
+                    { from: 'function_1', to: 'exit', type: 'continue' },
+                ],
+            })
+
+        /** Persist an edited graph and bust the worker's config cache, as Django's save + pub/sub would */
+        const applyLiveEditFlow = async (flow: HogFlow): Promise<void> => {
+            await hub.postgres.query(
+                PostgresUse.COMMON_WRITE,
+                `UPDATE posthog_hogflow SET actions = $2, edges = $3, updated_at = NOW() WHERE id = $1`,
+                [flow.id, JSON.stringify(flow.actions), JSON.stringify(flow.edges)],
+                'liveEditHogFlow'
+            )
+            ;(hogflowWorker as any).hogFlowManager.lazyLoader.markForRefresh(flow.id)
+        }
+
+        // Seconds from now until the single parked job's scheduled time.
+        const parkedInSeconds = async (): Promise<number> => {
+            let seconds = 0
+            await waitForExpect(async () => {
+                const parked = (await queryCyclotronJobs()).filter(
+                    (j: any) => j.status === 'available' && new Date(j.scheduled) > new Date()
+                )
+                expect(parked.length).toBe(1)
+                seconds = (new Date(parked[0].scheduled).getTime() - Date.now()) / 1000
+            }, 5000)
+            return seconds
+        }
+
+        it('parks a resolvable clock wait to its own instant, not the polling cap', async () => {
+            // The headline claim behind removing the poll: this run sleeps ~6 days in one go. Today the
+            // same wait re-parks ~860 times on the 10-minute cap to reach the same moment.
+            await createTrialWorkflow({ streams: ['person'], timers: [trialTimer] })
+            mockPersonRepo.fetchPersonsByDistinctIds.mockResolvedValue([
+                personWith({ trial_expiration_at: DateTime.utc().plus({ days: 7 }).toISO()! }),
+            ])
+
+            await triggerWorkflow(createGlobals())
+
+            // 7 days out minus the default 1 day of notice — so ~6 days, and emphatically not 600s.
+            const seconds = await parkedInSeconds()
+            expect(seconds).toBeGreaterThan(5.9 * 86400)
+            expect(seconds).toBeLessThan(6.1 * 86400)
+            expect(mockFetch).not.toHaveBeenCalled()
+        })
+
+        it('honors a per-person offset when scheduling', async () => {
+            // trial_reminder_days is a second person property, so the same flow parks to a different
+            // instant per person. A regression that ignored it would still park "plausibly" at 6 days.
+            await createTrialWorkflow({ streams: ['person'], timers: [trialTimer] })
+            mockPersonRepo.fetchPersonsByDistinctIds.mockResolvedValue([
+                personWith({
+                    trial_expiration_at: DateTime.utc().plus({ days: 7 }).toISO()!,
+                    trial_reminder_days: '3',
+                }),
+            ])
+
+            await triggerWorkflow(createGlobals())
+
+            const seconds = await parkedInSeconds()
+            expect(seconds).toBeGreaterThan(3.9 * 86400)
+            expect(seconds).toBeLessThan(4.1 * 86400)
+        })
+
+        it('falls back to the polling cap when the referenced data has not landed yet', async () => {
+            // Production writes trial_expiration_at in the step before this one, via async capture, so
+            // the timer is unresolvable on first park. It must retry in minutes — sleeping to the 20d
+            // deadline here would silently lose the wake for every run.
+            await createTrialWorkflow({ streams: ['person'], timers: [trialTimer] })
+            mockPersonRepo.fetchPersonsByDistinctIds.mockResolvedValue([personWith({})])
+
+            await triggerWorkflow(createGlobals())
+
+            const seconds = await parkedInSeconds()
+            expect(seconds).toBeGreaterThan(9 * 60)
+            expect(seconds).toBeLessThan(11 * 60)
+        })
+
+        it('re-parks to the real instant once the awaited data lands', async () => {
+            // The transition every production run of this flow depends on. The step before the wait
+            // writes trial_expiration_at through async capture, so the first park happens with the
+            // timer unresolvable and the property only shows up a beat later. This walks a single run
+            // across that boundary: short retry first, then a one-shot park to the true instant.
+            //
+            // Rather than idle for the real retry interval, the job's schedule is pulled forward to
+            // simulate it elapsing — the worker then dequeues it exactly as it would in production.
+            await createTrialWorkflow({ streams: ['person'], timers: [trialTimer] })
+            mockPersonRepo.fetchPersonsByDistinctIds.mockResolvedValue([personWith({})])
+
+            await triggerWorkflow(createGlobals())
+
+            expect(await parkedInSeconds()).toBeLessThan(11 * 60)
+
+            // Ingestion catches up: the person now carries the date the wait is keyed on.
+            mockPersonRepo.fetchPersonsByDistinctIds.mockResolvedValue([
+                personWith({ trial_expiration_at: DateTime.utc().plus({ days: 7 }).toISO()! }),
+            ])
+            // The worker caches persons for a minute, so a real retry only sees the new property
+            // because it lands well after that window. Expire the cache to stand in for that gap —
+            // without this the retry re-reads the stale person and the timer stays unresolvable.
+            ;(hogflowWorker as any).personsManager.clear()
+            const parked = (await queryCyclotronJobs()).find(
+                (j: any) => j.status === 'available' && new Date(j.scheduled) > new Date()
+            )
+            const pulled = await cyclotronPool.query('UPDATE cyclotron_jobs SET scheduled = now() WHERE id = $1', [
+                parked!.id,
+            ])
+            expect(pulled.rowCount).toBe(1)
+
+            // Same run, same job — now parked once, to the instant the condition actually flips.
+            await waitForExpect(async () => {
+                const seconds = await parkedInSeconds()
+                expect(seconds).toBeGreaterThan(5.9 * 86400)
+                expect(seconds).toBeLessThan(6.1 * 86400)
+            }, 10000)
+            expect(mockFetch).not.toHaveBeenCalled()
+        })
+
+        it('follows a live edit that moves its wake earlier (timing-reschedule sweep)', async () => {
+            // Composes with the follow-live timing sweep: editing a wait's condition can move its
+            // wake EARLIER, which a long park would otherwise sleep straight through. The sweep
+            // (get_timing_reschedule_action_ids, which fires on any condition edit) pulls parked runs
+            // forward; this proves the run then re-parks off the NEW plan rather than the stale one.
+            // Without that the poll used to paper over it by re-checking every 10 minutes.
+            const flow = await createWorkflowFlow({
+                actions: {
+                    trigger: trigger(),
+                    wait_condition: {
+                        type: 'wait_until_condition',
+                        config: {
+                            condition: { filters: HOG_FILTERS_EXAMPLES.elements_text_filter.filters },
+                            max_wait_duration: '20d',
+                            wake_plan: { streams: ['person'], timers: [trialTimer] },
+                        },
+                    },
+                    function_1: fetchAction('https://example.com/after-wait'),
+                    exit: exitAction(),
+                },
+                edges: [
+                    { from: 'trigger', to: 'wait_condition', type: 'continue' },
+                    { from: 'wait_condition', to: 'exit', type: 'branch', index: 0 },
+                    { from: 'wait_condition', to: 'function_1', type: 'continue' },
+                    { from: 'function_1', to: 'exit', type: 'continue' },
+                ],
+            })
+            mockPersonRepo.fetchPersonsByDistinctIds.mockResolvedValue([
+                personWith({ trial_expiration_at: DateTime.utc().plus({ days: 7 }).toISO()! }),
+            ])
+
+            await triggerWorkflow(createGlobals())
+            const before = await parkedInSeconds()
+            expect(before).toBeGreaterThan(5.9 * 86400)
+
+            // The customer widens the notice period from 1 day to 5. Django recompiles the condition,
+            // re-derives the plan, and the sweep marks this action for rescheduling.
+            const wait = flow.actions.find((a) => a.id === 'wait_condition')!
+            ;(wait.config as any).wake_plan = {
+                streams: ['person'],
+                timers: [
+                    [
+                        '_H',
+                        1,
+                        33,
+                        5 * 86400,
+                        32,
+                        'trial_expiration_at',
+                        32,
+                        'properties',
+                        32,
+                        'person',
+                        1,
+                        3,
+                        2,
+                        'toDateTime',
+                        1,
+                        2,
+                        'toUnixTimestamp',
+                        1,
+                        7,
+                        2,
+                        'fromUnixTimestamp',
+                        1,
+                    ],
+                ],
+            }
+            await applyLiveEditFlow(flow)
+            await cyclotronPool.query(
+                `UPDATE cyclotron_jobs SET scheduled = NOW() WHERE ${statusColumn} = 'available' AND scheduled > NOW()`
+            )
+
+            // Re-parked off the edited plan: 7 days out minus 5 days of notice, so ~2 days.
+            await waitForExpect(async () => {
+                const after = await parkedInSeconds()
+                expect(after).toBeGreaterThan(1.9 * 86400)
+                expect(after).toBeLessThan(2.1 * 86400)
+            }, 10000)
+            expect(mockFetch).not.toHaveBeenCalled()
+        })
+
+        it('keeps polling a wait saved before wake plans existed', async () => {
+            // The day-one state of every flow already in the database: no wake_plan at all, because
+            // the field is only written when a flow is next saved. Those runs must behave exactly as
+            // they do today, which is what makes merging this a no-op until a backfill lands.
+            await createTrialWorkflow(undefined as any)
+            mockPersonRepo.fetchPersonsByDistinctIds.mockResolvedValue([personWith({})])
+
+            await triggerWorkflow(createGlobals())
+
+            const seconds = await parkedInSeconds()
+            expect(seconds).toBeGreaterThan(9 * 60)
+            expect(seconds).toBeLessThan(11 * 60)
+        })
+
+        it('keeps the 10-minute cap for a wait with no derivable plan', async () => {
+            // Fail-closed path: flows saved before wake plans existed must behave exactly as today.
+            await createTrialWorkflow({ streams: [], timers: [], unsupported_reason: 'not invertible' })
+            mockPersonRepo.fetchPersonsByDistinctIds.mockResolvedValue([personWith({})])
+
+            await triggerWorkflow(createGlobals())
+
+            const seconds = await parkedInSeconds()
+            expect(seconds).toBeGreaterThan(9 * 60)
+            expect(seconds).toBeLessThan(11 * 60)
+        })
+    })
+
     describe('wait_until_condition: condition matches immediately', () => {
         beforeEach(async () => {
             await createWorkflow({
