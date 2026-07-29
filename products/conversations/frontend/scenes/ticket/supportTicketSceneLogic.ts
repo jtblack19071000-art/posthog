@@ -47,6 +47,8 @@ import type { TeamPublicType, TeamType } from '../../../../../frontend/src/types
 import type { UserType } from '../../../../../frontend/src/types'
 import { assigneeSelectLogic } from '../../components/Assignee'
 import type { Assignee, TicketAssignee } from '../../components/Assignee'
+import { TemplateVariableValues } from '../../components/Editor/templateVariables'
+import type { QuickActionActionsApi } from '../../generated/api.schemas'
 import { supportTicketCounterLogic } from '../../supportTicketCounterLogic'
 import { priorityOptions } from '../../types'
 import type {
@@ -147,6 +149,10 @@ function createExceptionsQuery(sessionId?: string, ticketCreatedAt?: string): Da
 /** Why a customer-facing email reply on this ticket can never be delivered. */
 export type EmailReplyBlockedReason = 'email_disabled' | 'no_recipient' | 'no_channel'
 
+// The ticket fields updateTicket can PATCH. Passing a subset restricts the save to just those,
+// so applying a quick action doesn't sweep up unrelated unsaved edits.
+export type TicketWriteField = 'status' | 'priority' | 'assignee' | 'tags' | 'snoozed_until'
+
 /**
  * Mirrors the backend gates in send_email_reply_on_team_message / _process_outbox_row:
  * a reply that fails any of these is saved as a comment but never delivered.
@@ -209,6 +215,7 @@ export interface supportTicketSceneLogicValues {
     snoozedUntil: string | null
     status: TicketStatus | null
     tags: string[]
+    templateVariables: TemplateVariableValues
     ticket: Ticket | null
     ticketLoading: boolean
     ticketUpdating: boolean
@@ -220,6 +227,9 @@ export interface supportTicketSceneLogicActions {
     loadTickets: () => {
         value: true
     } // supportTicketsSceneLogic
+    applyTicketActions: (ticketActions: QuickActionActionsApi) => {
+        ticketActions: QuickActionActionsApi
+    }
     dismissKnowledgeGap: (suggestionId: string) => {
         suggestionId: string
     }
@@ -399,8 +409,8 @@ export interface supportTicketSceneLogicActions {
         messageId: string
         rating: AiReplyFeedbackRating
     }
-    updateTicket: () => {
-        value: true
+    updateTicket: (restrictToFields?: TicketWriteField[]) => {
+        restrictToFields: TicketWriteField[] | undefined
     }
 }
 
@@ -414,6 +424,11 @@ export interface supportTicketSceneLogicMeta {
     key: number | string
     __keaTypeGenInternalSelectorTypes: {
         breadcrumbs: (id: number | string) => Breadcrumb[]
+        templateVariables: (
+            ticket: Ticket | null,
+            person: PersonType | null,
+            user: UserType | null
+        ) => TemplateVariableValues
         emailReplyBlockedReason: (
             ticket: Ticket | null,
             currentTeam: TeamPublicType | TeamType | null
@@ -470,7 +485,7 @@ export const supportTicketSceneLogic = kea<supportTicketSceneLogicType>([
         setTicket: (ticket: Ticket | null) => ({ ticket }),
         setTicketLoading: (loading: boolean) => ({ loading }),
         incrementUnreadCustomerCount: true,
-        updateTicket: true,
+        updateTicket: (restrictToFields?: TicketWriteField[]) => ({ restrictToFields }),
         setTicketUpdating: (updating: boolean) => ({ updating }),
 
         loadMessages: true,
@@ -501,6 +516,7 @@ export const supportTicketSceneLogic = kea<supportTicketSceneLogicType>([
         setPriority: (priority: TicketPriority) => ({ priority }),
         setAssignee: (assignee: TicketAssignee) => ({ assignee }),
         setTags: (tags: string[]) => ({ tags }),
+        applyTicketActions: (ticketActions: QuickActionActionsApi) => ({ ticketActions }),
         setSnoozedUntil: (snoozedUntil: string | null) => ({ snoozedUntil }),
 
         // Session context actions
@@ -784,6 +800,30 @@ export const supportTicketSceneLogic = kea<supportTicketSceneLogicType>([
                 return [{ key: ['SupportTicketDetail', id], name }]
             },
         ],
+        templateVariables: [
+            (s) => [s.ticket, s.person, s.user],
+            (ticket: Ticket | null, person: PersonType | null, user: UserType | null): TemplateVariableValues => {
+                // Prefer the ticket's embedded person, which is present synchronously on load and is
+                // not nulled when the separate person lookup errors, then fall back to that loader,
+                // anonymous traits, and the sender email. Mirrors the message-display resolution below.
+                const customerName =
+                    ticket?.person?.properties?.name ||
+                    person?.properties?.name ||
+                    ticket?.person?.properties?.email ||
+                    person?.properties?.email ||
+                    ticket?.anonymous_traits?.name ||
+                    ticket?.anonymous_traits?.email ||
+                    ticket?.email_from ||
+                    ''
+                const agentName = [user?.first_name, user?.last_name].filter(Boolean).join(' ')
+                return {
+                    'customer.name': customerName,
+                    'ticket.number': ticket?.ticket_number != null ? String(ticket.ticket_number) : '',
+                    'agent.name': agentName || user?.first_name || '',
+                    'agent.first_name': user?.first_name || '',
+                }
+            },
+        ],
         emailReplyBlockedReason: [
             (s) => [s.ticket, s.currentTeam],
             (
@@ -977,6 +1017,44 @@ export const supportTicketSceneLogic = kea<supportTicketSceneLogicType>([
         ],
     }),
     listeners(({ actions, values, props, cache }) => ({
+        applyTicketActions: ({ ticketActions }) => {
+            const fields: TicketWriteField[] = []
+            if (ticketActions.status) {
+                actions.setStatus(ticketActions.status as TicketStatus)
+                fields.push('status')
+            }
+            if (ticketActions.priority) {
+                actions.setPriority(ticketActions.priority as TicketPriority)
+                fields.push('priority')
+            }
+            if (ticketActions.tags) {
+                actions.setTags(ticketActions.tags)
+                fields.push('tags')
+            }
+            if (ticketActions.assignee !== undefined) {
+                const assignee = ticketActions.assignee
+                if (assignee && assignee.id != null) {
+                    const type = assignee.type === 'role' ? 'role' : 'user'
+                    const id = type === 'user' ? Number(assignee.id) : assignee.id
+                    // A non-numeric user id becomes NaN, serializes to null, and would silently clear
+                    // the assignee. Skip the assignee action rather than wiping it.
+                    if (type === 'user' && Number.isNaN(id)) {
+                        lemonToast.error('That quick action has an invalid assignee, so it was skipped.')
+                    } else {
+                        actions.setAssignee({ type, id })
+                        fields.push('assignee')
+                    }
+                } else {
+                    actions.setAssignee(null)
+                    fields.push('assignee')
+                }
+            }
+            // Persist only the fields this quick action set, so any unrelated unsaved ticket edits
+            // aren't saved as a side effect. Text insertion into the composer is handled separately.
+            if (fields.length > 0) {
+                actions.updateTicket(fields)
+            }
+        },
         loadTicket: async () => {
             if (props.id === 'new') {
                 actions.setTicket(null)
@@ -1027,7 +1105,7 @@ export const supportTicketSceneLogic = kea<supportTicketSceneLogicType>([
             // Load previous tickets after person is loaded
             actions.loadPreviousTickets()
         },
-        updateTicket: async (_, breakpoint) => {
+        updateTicket: async ({ restrictToFields }, breakpoint) => {
             if (props.id === 'new') {
                 actions.setTicketUpdating(false)
                 return
@@ -1047,15 +1125,26 @@ export const supportTicketSceneLogic = kea<supportTicketSceneLogicType>([
                 snoozed_until: string | null
             }> = {}
 
-            if (values.status && values.status !== values.ticket?.status) {
+            // With no restriction, save every locally-edited field (the "Save changes" flow). When a
+            // quick action passes its own field list, save only those so unrelated edits stay pending.
+            const includeField = (field: TicketWriteField): boolean =>
+                !restrictToFields || restrictToFields.includes(field)
+
+            if (includeField('status') && values.status && values.status !== values.ticket?.status) {
                 data.status = values.status
             }
-            if (values.priority && values.priority !== values.ticket?.priority) {
+            if (includeField('priority') && values.priority && values.priority !== values.ticket?.priority) {
                 data.priority = values.priority
             }
-            data.assignee = values.assignee
-            data.tags = values.tags
-            data.snoozed_until = values.snoozedUntil
+            if (includeField('assignee')) {
+                data.assignee = values.assignee
+            }
+            if (includeField('tags')) {
+                data.tags = values.tags
+            }
+            if (includeField('snoozed_until')) {
+                data.snoozed_until = values.snoozedUntil
+            }
 
             const request = api.conversationsTickets.update(props.id.toString(), data)
             cache.ticketUpdateRequest = request

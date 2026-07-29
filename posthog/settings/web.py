@@ -616,6 +616,13 @@ SPECTACULAR_SETTINGS = {
         "UserInterviewSearchDocumentTypeEnum": "products.user_interviews.backend.facade.enums.SEARCH_DOCUMENT_TYPES",
         "BatchExportRunStatusEnum": "products.batch_exports.backend.models.batch_export.BatchExportRun.Status",
         "HeatmapType": "products.web_analytics.backend.models.heatmap_saved.SavedHeatmap.Type",
+        # Conversations ticket + quick-action priority share one choice set. Pin its name so the
+        # quick-action `priority` field doesn't collide with other products' `priority` enums.
+        "SupportPriorityEnum": "products.conversations.backend.models.constants.Priority",
+        # Conversations' quick-action `visibility` (team/personal) shares the generic `VisibilityEnum`
+        # basename with ColumnConfiguration's `visibility`. Pin ColumnConfiguration to its existing
+        # specific name so the collision resolves without renaming/churning product_analytics' types.
+        "ColumnConfigurationVisibilityEnum": "posthog.models.column_configuration.ColumnConfiguration.Visibility",
         # Pin the subscriptions target enum to its existing name so adding customer_analytics'
         # `target_type` (below, inline-list category) doesn't auto-rename this shared-basename enum
         # and churn subscriptions' generated types.
