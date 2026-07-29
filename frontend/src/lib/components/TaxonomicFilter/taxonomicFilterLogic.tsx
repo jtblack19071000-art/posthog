@@ -57,6 +57,7 @@ import {
     getMCPPropertyFilterOptions,
     includesMCPAnalyticsEvents,
 } from 'lib/components/TaxonomicFilter/utils/mcpProperties'
+import { replayPropertyValuesEndpoint } from 'lib/components/TaxonomicFilter/utils/replayPropertyValues'
 import { FEATURE_FLAGS } from 'lib/constants'
 import { IconCohort } from 'lib/lemon-ui/icons'
 import { Link } from 'lib/lemon-ui/Link'
@@ -1862,12 +1863,7 @@ export const taxonomicFilterLogic = kea<taxonomicFilterLogicType>([
                         getValue: (option: Record<string, any>) => option.key,
                         valuesEndpoint: (key) => {
                             if (key === 'visited_page') {
-                                return (
-                                    `api/environments/${teamId}/events/values/?key=` +
-                                    encodeURIComponent('$current_url') +
-                                    '&event_name=' +
-                                    encodeURIComponent('$pageview')
-                                )
+                                return replayPropertyValuesEndpoint(teamId, key)
                             }
                         },
                         getPopoverHeader: () => 'Replay',
