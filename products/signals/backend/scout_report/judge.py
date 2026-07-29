@@ -150,3 +150,23 @@ async def judge_scout_report(
     )
     status = resolve_authored_report_status(safe=safety_response.choice, actionability=actionability.actionability)
     return ScoutReportJudgement(status=status, safety=safety, actionability=actionability)
+
+
+async def judge_report_content_safety(*, team_id: int, title: str, summary: str) -> SafetyJudgment:
+    """Safety-judge the prose an `edit_report` would leave on the report, before it is persisted.
+
+    Unlike `judge_scout_report`, an edit carries no new backing evidence — only rewritten prose — so the
+    judge sees exactly the text that would surface in the inbox and feed autostart. Callers suppress the
+    content write, leaving the existing already-judged prose in place, when the returned judgment is
+    unsafe — keeping the safety judge on every content-surfacing write the way `emit_report` already
+    has it.
+
+    `title`/`summary` are the report's *resolved final* pair, not just the fields this edit supplies: an
+    edit may rewrite one and leave the other standing, and it is the combination a reader (and the
+    implementation agent) sees. Judging only the supplied half would let a title that reads as an
+    instruction pass because the summary it acts on isn't in the prompt."""
+    safety_response = await judge_report_safety(team_id=team_id, signals=[_report_content_signal(title, summary)])
+    return SafetyJudgment(
+        choice=safety_response.choice,
+        explanation=safety_response.explanation if not safety_response.choice else None,
+    )
