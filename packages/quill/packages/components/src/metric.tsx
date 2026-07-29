@@ -36,10 +36,10 @@ interface MetricContextValue {
         colors?: ChangeColor
         tooltip?: string
     } | null
-    /** Sparkline wiring, or null when no series was supplied. */
+    /** Sparkline wiring, or null when nothing was supplied to draw. */
     sparkline: {
-        /** Per-index total when `series` is set, otherwise the single series' values. */
-        data: number[]
+        /** The single line to draw. Ignored when `series` is set. */
+        data?: number[]
         series?: Series[]
         labels?: string[]
         theme: ChartTheme
@@ -76,8 +76,11 @@ export interface MetricProps {
     value?: number
     /** Series values. When present, a `MetricSparkline` renders and hovering a point swaps the headline. */
     data?: number[]
-    /** Multi-series sparkline (one line per series). The headline, hover and change pill run on the
-     *  per-index total, so the tile still reads as one number. Ignores `data`/`color`. */
+    /** Multi-series sparkline — one line per series, drawn instead of the single `data` line
+     *  (`color`/`sparklineDashedFromIndex` are ignored, express them per series). This only says what
+     *  to draw: the headline, hover and change pill still read `data`, so pass the aggregate that
+     *  makes sense for the metric (a total, an average, one representative series). Without `data` or
+     *  `value` there is no headline number and the tile renders nothing. */
     series?: Series[]
     /** Labels paired with `data`. Used for the default subtitle on hover. */
     labels?: string[]
@@ -180,45 +183,32 @@ function MetricInner({
     dataAttr,
     children,
 }: Omit<MetricProps, 'onError'>): React.ReactElement | null {
-    // A multi-series tile still reads as one number: the headline, hover and change pill run on the
-    // per-index total across the series, while the sparkline draws the breakdown.
-    const sparklineData = React.useMemo<number[] | null>(() => {
-        if (theme == null) {
-            return null
-        }
-        if (series != null && series.length > 0) {
-            const pointCount = Math.max(0, ...series.map((s) => s.data.length))
-            const totals = Array.from({ length: pointCount }, (_, i) =>
-                series.reduce((acc, s) => acc + (s.data[i] ?? 0), 0)
-            )
-            return totals.length > 0 ? totals : null
-        }
-        return data != null && data.length > 0 ? data : null
-    }, [series, data, theme])
-    const lastIndex = sparklineData ? sparklineData.length - 1 : -1
+    // What the headline, hover scrub and fallback change read. `series` only says what to draw — how
+    // several series combine into one number (sum, average, or not at all) is the caller's call, so a
+    // multi-series tile passes the aggregate it wants as `data`.
+    const metricData = data != null && data.length > 0 ? data : null
+    const hasSparkline = theme != null && ((series != null && series.length > 0) || metricData != null)
+    const lastIndex = metricData ? metricData.length - 1 : -1
 
     const [hoverIndex, setHoverIndex] = React.useState(-1)
     const intentIndex = useHoverIntent(hoverIndex, hoverIntentMs)
     const activeIndex = intentIndex >= 0 ? intentIndex : lastIndex
 
-    const restingValue = value ?? (sparklineData ? sparklineData[lastIndex] : undefined)
-    const animationTarget = sparklineData && intentIndex >= 0 ? (sparklineData[intentIndex] ?? 0) : (restingValue ?? 0)
+    const restingValue = value ?? (metricData ? metricData[lastIndex] : undefined)
+    const animationTarget = metricData && intentIndex >= 0 ? (metricData[intentIndex] ?? 0) : (restingValue ?? 0)
     const animatedValue = useAnimatedNumber(animationTarget, animationMs)
 
-    const baselineValue = React.useMemo(
-        () => sparklineData?.find((v) => v !== 0 && Number.isFinite(v)),
-        [sparklineData]
-    )
+    const baselineValue = React.useMemo(() => metricData?.find((v) => v !== 0 && Number.isFinite(v)), [metricData])
 
     const ctx = React.useMemo<MetricContextValue | null>(() => {
         if (restingValue == null) {
             return null
         }
 
-        const liveValue = sparklineData ? (sparklineData[activeIndex] ?? 0) : restingValue
-        const usePrevPointHover = hoverChangeFromPreviousPoint && intentIndex >= 0 && sparklineData != null
+        const liveValue = metricData ? (metricData[activeIndex] ?? 0) : restingValue
+        const usePrevPointHover = hoverChangeFromPreviousPoint && intentIndex >= 0 && metricData != null
         const fallbackChangePercent = computeFallbackChangePercent(
-            sparklineData,
+            metricData,
             usePrevPointHover,
             intentIndex,
             liveValue,
@@ -237,7 +227,7 @@ function MetricInner({
         const good = goodDirection === 'up' ? positive : !positive
 
         return {
-            headlineDisplay: sparklineData ? formatValue(animatedValue) : formatValue(restingValue),
+            headlineDisplay: metricData ? formatValue(animatedValue) : formatValue(restingValue),
             subtitle:
                 subtitle ?? (intentIndex < 0 && restingSubtitle != null ? restingSubtitle : labels?.[activeIndex]),
             change:
@@ -251,9 +241,9 @@ function MetricInner({
                           tooltip: usePrevPointHover ? undefined : changeTooltip,
                       }
                     : null,
-            sparkline: sparklineData
+            sparkline: hasSparkline
                 ? {
-                      data: sparklineData,
+                      data: metricData ?? undefined,
                       series,
                       labels,
                       theme: theme!,
@@ -269,7 +259,8 @@ function MetricInner({
         }
     }, [
         restingValue,
-        sparklineData,
+        metricData,
+        hasSparkline,
         activeIndex,
         intentIndex,
         hoverChangeFromPreviousPoint,
