@@ -9,7 +9,7 @@ import { logger } from '~/common/utils/logger'
 import { captureException } from '~/common/utils/posthog'
 import { promiseRetry } from '~/common/utils/retries'
 import { emitIngestionWarning } from '~/ingestion/common/ingestion-warnings'
-import { Properties } from '~/plugin-scaffold'
+import { PluginEvent, Properties } from '~/plugin-scaffold'
 import { InternalPerson } from '~/types'
 
 import { PersonContext } from './person-context'
@@ -457,6 +457,13 @@ export class PersonMergeService {
         return total
     }
 
+    /** One folded event's $set/$set_once applied to the accumulating merge properties. */
+    private applyEventProperties(event: PluginEvent, target: InternalPerson, properties: Properties): Properties {
+        const propertyUpdates = computeEventPropertyUpdates(event, properties, this.context.updateAllProperties)
+        const [updated] = applyEventPropertyUpdates(propertyUpdates, { ...target, properties })
+        return updated.properties
+    }
+
     private async executeFoldedMerge(plan: MergeFoldPlan, currentAnonDistinctId: string): Promise<PersonMergeResult> {
         const teamId = this.context.team.id
         this.context.updateIsIdentified = true
@@ -488,6 +495,7 @@ export class PersonMergeService {
 
         // Partition pairs, preserving pair order for property-merge precedence.
         const mergeSources: InternalPerson[] = []
+        const mergeSourceByAnonDistinctId = new Map<string, InternalPerson>()
         const seenSourceIds = new Set<string>([target.id])
         const missingPairs: MergeFoldPair[] = []
         for (const pair of pairsToFold) {
@@ -498,7 +506,7 @@ export class PersonMergeService {
                         illegalDistinctId: pair.anonDistinctId,
                         otherDistinctId: plan.targetDistinctId,
                         distinctId: plan.targetDistinctId,
-                        eventUuid: pair.eventUuid,
+                        eventUuid: pair.event.uuid,
                     },
                     pipelineStep: 'person-merge',
                     alwaysSend: true,
@@ -522,7 +530,7 @@ export class PersonMergeService {
                         sourcePersonDistinctId: pair.anonDistinctId,
                         targetPersonDistinctId: plan.targetDistinctId,
                         distinctId: plan.targetDistinctId,
-                        eventUuid: pair.eventUuid,
+                        eventUuid: pair.event.uuid,
                         personId: target.uuid,
                         otherPersonId: source.uuid,
                     },
@@ -533,6 +541,7 @@ export class PersonMergeService {
             }
             seenSourceIds.add(source.id)
             mergeSources.push(source)
+            mergeSourceByAnonDistinctId.set(pair.anonDistinctId, source)
         }
 
         if (mergeSources.length === 0 && missingPairs.length === 0) {
@@ -541,21 +550,34 @@ export class PersonMergeService {
             return mergeSuccess(target, Promise.resolve(), true)
         }
 
-        // Sequential property precedence: each pair merges source properties
-        // under the accumulated target's (target wins, earlier sources win
-        // over later ones). Event $set/$set_once apply on top, as in mergePeople.
-        let mergedProperties: Properties = target.properties
-        for (const source of mergeSources) {
-            mergedProperties = { ...source.properties, ...mergedProperties }
+        // Walk the pairs in order: each merges its source's properties under the
+        // accumulated target's (target wins, earlier sources win over later
+        // ones), and the current event applies its $set/$set_once at its own
+        // pair's position rather than after every source. Applying it last let a
+        // later source claim a $set_once key the event owns, which is how
+        // $initial_* properties ended up taken from a chronologically later
+        // profile. Pairs beyond the current event keep contributing their source
+        // properties but not their event's — those events apply their own
+        // updates when they short-circuit against the executed plan, so this
+        // event's snapshot never carries a later event's $set.
+        const foldTarget = target
+        // -1 when the bootstrap above consumed the current event's pair. Its
+        // event still has to settle before the remaining sources union in: the
+        // bootstrap's one-person-exists branch only attaches the distinct id and
+        // leaves the properties to the update that follows the merge.
+        const currentPairIndex = pairsToFold.findIndex((pair) => pair.anonDistinctId === currentAnonDistinctId)
+        let mergedProperties: Properties = foldTarget.properties
+        if (currentPairIndex === -1) {
+            mergedProperties = this.applyEventProperties(this.context.event, foldTarget, mergedProperties)
         }
-        const propertyUpdates = computeEventPropertyUpdates(
-            this.context.event,
-            mergedProperties,
-            this.context.updateAllProperties
-        )
-        const [updatedTempPerson] = applyEventPropertyUpdates(propertyUpdates, {
-            ...target,
-            properties: mergedProperties,
+        pairsToFold.forEach((pair, index) => {
+            const source = mergeSourceByAnonDistinctId.get(pair.anonDistinctId)
+            if (source) {
+                mergedProperties = { ...source.properties, ...mergedProperties }
+            }
+            if (index <= currentPairIndex) {
+                mergedProperties = this.applyEventProperties(pair.event, foldTarget, mergedProperties)
+            }
         })
 
         const createdAt = DateTime.min(target.created_at, ...mergeSources.map((source) => source.created_at))
@@ -574,7 +596,7 @@ export class PersonMergeService {
                         currentTarget,
                         {
                             created_at: createdAt,
-                            properties: updatedTempPerson.properties,
+                            properties: mergedProperties,
                             is_identified: true,
                             version,
                         },
