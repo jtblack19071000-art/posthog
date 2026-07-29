@@ -1,5 +1,6 @@
 """Serializers for Conversations API."""
 
+from typing import Any
 from urllib.parse import urlparse
 
 from drf_spectacular.utils import extend_schema_field
@@ -101,27 +102,21 @@ class WidgetMessageSerializer(WidgetAuthSerializer):
         if not isinstance(value, dict):
             raise serializers.ValidationError("traits must be a dictionary")
 
-        if len(value) > 50:
-            raise serializers.ValidationError(f"Too many traits: {len(value)} (max 50)")
-
-        validated = {}
+        validated: dict[str, str | None] = {}
         for key, val in value.items():
+            if len(validated) >= 50:
+                break
+
             # Validate key is a string with reasonable length
-            if not isinstance(key, str):
+            if not isinstance(key, str) or len(key) > 200:
                 continue
-            if len(key) > 200:
-                raise serializers.ValidationError(f"Trait key too long: '{key[:50]}...' (max 200 chars)")
 
             # Only allow simple types for MVP
             if not isinstance(val, str | int | float | bool | type(None)):
                 continue
 
-            # Convert to string and validate length
-            str_value = str(val) if val is not None else None
-            if str_value and len(str_value) > 500:
-                raise serializers.ValidationError(f"Trait value too long for '{key}' (max 500 chars)")
-
-            validated[key] = str_value
+            # Convert to string and truncate
+            validated[key] = str(val)[:500] if val is not None else None
 
         return validated
 
@@ -129,24 +124,21 @@ class WidgetMessageSerializer(WidgetAuthSerializer):
         if not isinstance(value, dict):
             raise serializers.ValidationError("session_context must be a dictionary")
 
-        if len(value) > 20:
-            raise serializers.ValidationError(f"Too many session context fields: {len(value)} (max 20)")
-
-        validated = {}
+        validated: dict[str, Any] = {}
         for key, val in value.items():
-            # Validate key
-            if not isinstance(key, str):
-                continue
-            if len(key) > 100:
-                raise serializers.ValidationError(f"Session context key too long: '{key[:50]}...' (max 100 chars)")
+            if len(validated) >= 20:
+                break
 
-            # Allow simple types and validate length
+            # Validate key
+            if not isinstance(key, str) or len(key) > 100:
+                continue
+
+            # Allow simple types only
             if not isinstance(val, str | int | float | bool | type(None)):
                 continue
 
-            # Validate string length for string values
-            if isinstance(val, str) and len(val) > 2000:  # URLs can be long
-                raise serializers.ValidationError(f"Session context value too long for '{key}' (max 2000 chars)")
+            if isinstance(val, str):
+                val = val[:2000]  # URLs can be long
 
             validated[key] = val
 
