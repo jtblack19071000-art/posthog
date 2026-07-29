@@ -42,6 +42,19 @@ jest.mock('products/business_knowledge/frontend/generated/api', () => ({
     businessKnowledgeGapSuggestionsDismissCreate: jest.fn().mockResolvedValue(undefined),
 }))
 
+jest.mock('@posthog/lemon-ui', () => ({
+    ...jest.requireActual('@posthog/lemon-ui'),
+    lemonToast: {
+        success: jest.fn(),
+        error: jest.fn(),
+        info: jest.fn(),
+        warning: jest.fn(),
+        dismiss: jest.fn(),
+    },
+}))
+
+import { lemonToast } from '@posthog/lemon-ui'
+
 import api from '~/lib/api'
 
 const submitAiFeedbackMock = api.conversationsTickets.submitAiFeedback as jest.Mock
@@ -286,6 +299,8 @@ describe('supportTicketSceneLogic sendMessage with statusAfterSend', () => {
         commentsCreateMock.mockReset().mockResolvedValue(undefined)
         ticketGetMock.mockReset().mockResolvedValue(loadedTicket())
         ticketUpdateMock.mockReset()
+        ;(lemonToast.error as jest.Mock).mockClear()
+        ;(lemonToast.dismiss as jest.Mock).mockClear()
         // A non-'new', dash-free id: sendMessage early-returns on 'new' and loadTicket
         // treats ids containing '-' as UUIDs to redirect.
         logic = supportTicketSceneLogic({ id: 42 })
@@ -319,6 +334,90 @@ describe('supportTicketSceneLogic sendMessage with statusAfterSend', () => {
             expect.objectContaining({ status: statusAfterSend, assignee: expectedAssignee })
         )
         expect(logic.values.status).toBe(statusAfterSend)
+        expect(logic.values.hasUnsavedChanges).toBe(false)
+    })
+
+    // A field edit must persist on its own (debounced), with no explicit "Save changes" click.
+    it('autosaves a field edit through the same PATCH', async () => {
+        ticketUpdateMock.mockResolvedValue({ ...loadedTicket(), priority: 'high' })
+
+        await expectLogic(logic, () => {
+            logic.actions.setPriority('high')
+        }).toDispatchActions(['autosaveTicket', 'updateTicket', 'setTicket'])
+
+        expect(ticketUpdateMock).toHaveBeenCalledWith('42', expect.objectContaining({ priority: 'high' }))
+        expect(logic.values.hasUnsavedChanges).toBe(false)
+    })
+
+    // A failed autosave must not silently drop the edit: it stays unsaved (so the beforeUnload guard
+    // and the toast's Retry can recover it) and the loading state resets.
+    it('keeps the edit unsaved when the autosave fails', async () => {
+        ticketUpdateMock.mockRejectedValue(new Error('boom'))
+
+        await expectLogic(logic, () => {
+            logic.actions.setPriority('high')
+        })
+            .toDispatchActions(['autosaveTicket', 'updateTicket'])
+            .toFinishAllListeners()
+
+        expect(ticketUpdateMock).toHaveBeenCalled()
+        expect(logic.values.hasUnsavedChanges).toBe(true)
+        expect(logic.values.ticketUpdating).toBe(false)
+    })
+
+    // After a failed save, editing a different field must carry the failed edit along rather than
+    // persisting only the newest one, and must clear the failure toast that never auto-closes.
+    it('recovers a failed edit through the next successful save', async () => {
+        ticketUpdateMock.mockRejectedValue(new Error('boom'))
+        await expectLogic(logic, () => {
+            logic.actions.setPriority('high')
+        })
+            .toDispatchActions(['updateTicket'])
+            .toFinishAllListeners()
+
+        const { toastId } = (lemonToast.error as jest.Mock).mock.calls[0][1]
+
+        ticketUpdateMock.mockReset().mockResolvedValue({ ...loadedTicket(), priority: 'high', tags: ['billing'] })
+        await expectLogic(logic, () => {
+            logic.actions.setTags(['billing'])
+        })
+            .toDispatchActions(['updateTicket', 'setTicket'])
+            .toFinishAllListeners()
+
+        expect(ticketUpdateMock).toHaveBeenCalledWith(
+            '42',
+            expect.objectContaining({ priority: 'high', tags: ['billing'] })
+        )
+        expect(logic.values.hasUnsavedChanges).toBe(false)
+        expect(lemonToast.dismiss).toHaveBeenCalledWith(toastId)
+    })
+
+    // There is no per-field saving: Retry on the failure toast must re-send every pending edit
+    // (here two edits batched into one failed PATCH), not just the field that triggered it.
+    it('retries every pending edit from the failure toast', async () => {
+        ticketUpdateMock.mockRejectedValue(new Error('boom'))
+
+        await expectLogic(logic, () => {
+            logic.actions.setAssignee({ type: 'user', id: 7 })
+            logic.actions.setStatus('pending')
+        })
+            .toDispatchActions(['updateTicket'])
+            .toFinishAllListeners()
+
+        expect(ticketUpdateMock).toHaveBeenCalledTimes(1)
+        const { button } = (lemonToast.error as jest.Mock).mock.calls[0][1]
+
+        ticketUpdateMock
+            .mockReset()
+            .mockResolvedValue({ ...loadedTicket(), status: 'pending', assignee: { type: 'user', id: 7 } })
+        await expectLogic(logic, () => button.action())
+            .toDispatchActions(['updateTicket', 'setTicket'])
+            .toFinishAllListeners()
+
+        expect(ticketUpdateMock).toHaveBeenCalledWith(
+            '42',
+            expect.objectContaining({ status: 'pending', assignee: { type: 'user', id: 7 } })
+        )
         expect(logic.values.hasUnsavedChanges).toBe(false)
     })
 
