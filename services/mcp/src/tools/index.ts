@@ -3,6 +3,8 @@ import { filterStaffOnlyTools } from '@/lib/staff-only-tools'
 
 // AI observability
 import getLLMCosts from './aiObservability/getLLMCosts'
+// Conversations (settings tools are hand-written; ticket/view CRUD is codegen)
+import { getResponseTargetsTool, updateResponseTargetsTool } from './conversations/responseTargets'
 // Debug
 import debugMcpUiApps from './debug/debugMcpUiApps'
 // Experiments (hand-written — CRUD + lifecycle are codegen in generated/experiments.ts)
@@ -78,6 +80,10 @@ export const TOOL_MAP: Record<string, () => ToolBase<ZodObjectAny>> = {
     'feature-flag-get-definition-by-key': featureFlagGetDefinitionByKey,
 
     'path-cleaning-rules-update': updatePathCleaning,
+
+    // Conversations settings (team-level response-target ladder)
+    'conversations-response-targets-get': getResponseTargetsTool,
+    'conversations-response-targets-update': updateResponseTargetsTool,
 
     // Experiments (results is hand-written; CRUD + lifecycle are codegen)
     'experiment-results-get': getExperimentResults,
