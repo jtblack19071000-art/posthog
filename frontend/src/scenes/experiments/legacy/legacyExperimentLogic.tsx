@@ -1,7 +1,7 @@
 import { MakeLogicType, actions, connect, kea, key, listeners, path, props, reducers, selectors } from 'kea'
 
 import { lemonToast } from 'lib/lemon-ui/LemonToast/LemonToast'
-import { eventUsageLogic } from 'lib/utils/eventUsageLogic'
+import { eventUsageLogic, experimentMetricErrorMessage } from 'lib/utils/eventUsageLogic'
 import { runWithLimit } from 'scenes/dashboard/dashboardUtils'
 import { isLegacyExperimentQuery, isLegacySharedMetric } from 'scenes/experiments/utils'
 import { teamLogic } from 'scenes/teamLogic'
@@ -275,7 +275,22 @@ const loadLegacyMetrics = async ({
 
                 erroredCount++
 
-                // No telemetry here: the terminal `experiment metric error` event is emitted by the backend.
+                // The client is the only place that sees every terminal failure: concurrency-limiter
+                // rejections, Celery retry exhaustion, and poll timeouts never reach the backend's
+                // experiment query runner, so it cannot emit its event for them.
+                eventUsageLogic.actions.reportExperimentMetricErrored(experimentId, metric, teamId, queryId, {
+                    duration_ms: Math.round(performance.now() - startTime),
+                    metric_index: metricIndex,
+                    is_primary: isPrimary,
+                    is_retry: isRetry,
+                    refresh_id: refreshId,
+                    metric_kind: metricKind,
+                    execution_mode: 'async',
+                    error_code: errorCode,
+                    status_code: statusCode,
+                    error_message: experimentMetricErrorMessage(errorDetail),
+                    has_diagnostics: hasDiagnostics,
+                })
 
                 legacyResults[originalIndex] = null
                 onSetLegacyResults([...legacyResults])
