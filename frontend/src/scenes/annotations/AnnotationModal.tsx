@@ -2,7 +2,15 @@ import { useActions, useValues } from 'kea'
 import { Form } from 'kea-forms'
 
 import { IconX } from '@posthog/icons'
-import { LemonButton, LemonModal, LemonModalProps, LemonSelect, LemonSelectOptions, Link } from '@posthog/lemon-ui'
+import {
+    LemonButton,
+    LemonInputSelect,
+    LemonModal,
+    LemonModalProps,
+    LemonSelect,
+    LemonSelectOptions,
+    Link,
+} from '@posthog/lemon-ui'
 
 import { DatePicker } from 'lib/components/DatePicker/DatePicker'
 import { EmojiPickerPopover } from 'lib/components/EmojiPicker/EmojiPickerPopover'
@@ -12,6 +20,7 @@ import { LemonTextAreaMarkdown } from 'lib/lemon-ui/LemonTextArea/LemonTextAreaM
 import { shortTimeZone } from 'lib/utils/timezones'
 import { urls } from 'scenes/urls'
 
+import { tagsModel } from '~/models/tagsModel'
 import { AnnotationScope, AnnotationType } from '~/types'
 
 import { annotationModalLogic, annotationScopeToName } from './annotationModalLogic'
@@ -22,6 +31,33 @@ export function NewAnnotationButton(): JSX.Element {
         <LemonButton type="primary" data-attr="create-annotation" onClick={() => openModalToCreateAnnotation()}>
             New annotation
         </LemonButton>
+    )
+}
+
+function AnnotationTagsField(): JSX.Element {
+    // Reading tagsModel here rather than in AnnotationModal keeps the lazy project-wide tags
+    // fetch from firing on every chart render (the overlay mounts the modal unconditionally);
+    // this component only exists once Tag scope is selected.
+    const { tags: allTags, tagsLoading } = useValues(tagsModel)
+    return (
+        <LemonField
+            name="tags"
+            label="Tags"
+            info="This annotation will appear on every dashboard and insight carrying one of these tags."
+        >
+            {({ value, onChange }) => (
+                <LemonInputSelect
+                    mode="multiple"
+                    allowCustomValues
+                    value={value ?? []}
+                    onChange={onChange}
+                    options={allTags.map((tag) => ({ key: tag, label: tag }))}
+                    loading={tagsLoading}
+                    placeholder="Select or create tags…"
+                    data-attr="annotation-tags-select"
+                />
+            )}
+        </LemonField>
     )
 }
 
@@ -83,6 +119,11 @@ export function AnnotationModal({
                 existingModalAnnotation.dashboard_id !== annotationModal.dashboardId ? (
                     <Link to={urls.dashboard(existingModalAnnotation?.dashboard_id)} target="_blank" targetBlankIcon />
                 ) : null,
+        },
+        {
+            value: AnnotationScope.Tag,
+            label: annotationScopeToName[AnnotationScope.Tag],
+            tooltip: 'Show on every dashboard and insight carrying one of the selected tags.',
         },
         {
             value: AnnotationScope.Project,
@@ -173,6 +214,7 @@ export function AnnotationModal({
                         <LemonSelect options={scopeOptions} fullWidth />
                     </LemonField>
                 </div>
+                {annotationModal.scope === AnnotationScope.Tag && <AnnotationTagsField />}
                 <LemonField name="content" label="Content">
                     <LemonTextAreaMarkdown
                         placeholder="What's this annotation about?"
