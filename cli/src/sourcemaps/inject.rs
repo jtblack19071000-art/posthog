@@ -7,6 +7,7 @@ use crate::{
     api::releases::{Release, ReleaseBuilder},
     sourcemaps::{
         args::{FileSelectionArgs, ReleaseArgs},
+        constant::CHUNK_ID_NAMESPACE,
         content::SourceMapFile,
         source_pairs::{read_pairs, SourcePair},
     },
@@ -26,6 +27,23 @@ pub struct InjectArgs {
 
     #[clap(flatten)]
     pub release: ReleaseArgs,
+
+    /// EXPERIMENTAL: opt into the new release-injection mechanism. Instead of creating a release
+    /// over the API and stamping its id into the sourcemap, this resolves the release identity
+    /// locally (offline), derives content-addressed chunk ids that are stable across rebuilds, and
+    /// injects `_posthogRelease` into each chunk so the SDK emits it on every event. When unset
+    /// (the default), inject behaves exactly as before. Also settable via
+    /// `POSTHOG_CLI_EXPERIMENTAL_RELEASE_INJECTION`.
+    #[arg(
+        long,
+        env = "POSTHOG_CLI_EXPERIMENTAL_RELEASE_INJECTION",
+        value_parser = clap::builder::BoolishValueParser::new(),
+        num_args = 0..=1,
+        require_equals = true,
+        default_value = "false",
+        default_missing_value = "true",
+    )]
+    pub experimental_release_injection: bool,
 }
 
 impl InjectArgs {
@@ -43,6 +61,7 @@ pub fn inject_impl(
         file_selection,
         public_path_prefix,
         release,
+        experimental_release_injection,
     } = args;
 
     info!("injecting selection: {}", file_selection);
@@ -57,6 +76,10 @@ pub fn inject_impl(
         bail!("no source files found");
     }
 
+    // Both mechanisms attribute chunks to a release row. Reuse the release the caller already
+    // resolved (the `process` command shares one across inject and upload), otherwise fetch or
+    // create one over the API. This is why experimental inject is online: the release id it bakes
+    // into each chunk only exists once the row does.
     let created_release_id = if let Some(r) = existing_release {
         Some(r.id.to_string())
     } else {
@@ -66,7 +89,16 @@ pub fn inject_impl(
             .map(|r| r.id.to_string())
     };
 
-    pairs = inject_pairs(pairs, created_release_id)?;
+    if *experimental_release_injection {
+        // Content-addressed chunk ids, with the release id baked into each chunk as
+        // `_posthogRelease` so the SDK emits it on every event. The release id is deliberately not
+        // stamped into the sourcemap, so the symbol set stays release-independent and is shared by
+        // every release of the same code.
+        pairs = inject_pairs(pairs, created_release_id.as_deref())?;
+    } else {
+        // Legacy path: a random per-build chunk id with the release id stamped into the sourcemap.
+        pairs = inject_pairs_legacy(pairs, created_release_id)?;
+    }
 
     // Write the source and sourcemaps back to disk
     for pair in &pairs {
@@ -76,7 +108,27 @@ pub fn inject_impl(
     Ok(())
 }
 
+/// Experimental injection: content-addressed chunk ids plus an optional `_posthogRelease` id baked
+/// into each chunk.
 pub fn inject_pairs(
+    mut pairs: Vec<SourcePair>,
+    release_id: Option<&str>,
+) -> Result<Vec<SourcePair>> {
+    for pair in &mut pairs {
+        // Chunk ids are content-addressed and stable, so a chunk that already carries one is
+        // already injected — leave it untouched (idempotent re-injection).
+        if pair.get_chunk_id().is_none() {
+            let chunk_id = stable_chunk_id(&pair.source.inner.content);
+            pair.add_chunk_id(chunk_id, release_id)?;
+        }
+    }
+
+    Ok(pairs)
+}
+
+/// Legacy injection: a random per-build chunk id and the created release id stamped into the
+/// sourcemap. Regenerates the chunk id whenever the release id changes or is missing.
+pub fn inject_pairs_legacy(
     mut pairs: Vec<SourcePair>,
     created_release_id: Option<String>,
 ) -> Result<Vec<SourcePair>> {
@@ -90,12 +142,19 @@ pub fn inject_pairs(
             if let Some(previous_chunk_id) = pair.get_chunk_id() {
                 pair.update_chunk_id(previous_chunk_id, chunk_id)?;
             } else {
-                pair.add_chunk_id(chunk_id)?;
+                pair.add_chunk_id(chunk_id, None)?;
             }
         }
     }
 
     Ok(pairs)
+}
+
+/// Deterministically derive a chunk id from the minified source bytes (UUIDv5). Identical
+/// source produces an identical id on every machine and rebuild, so uploads dedupe and symbol
+/// sets stay stable — no per-build random id.
+fn stable_chunk_id(source_content: &str) -> String {
+    uuid::Uuid::new_v5(&CHUNK_ID_NAMESPACE, source_content.as_bytes()).to_string()
 }
 
 pub fn get_release_for_maps<'a>(
