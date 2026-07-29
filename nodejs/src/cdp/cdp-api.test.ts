@@ -1256,6 +1256,250 @@ describe('CDP API', () => {
         })
     })
 
+    describe('manual hogflow invocations', () => {
+        let mockQueueInvocations: jest.Mock
+
+        const activeEventHogFlow = (): Parameters<typeof insertHogFlow>[0] => ({
+            id: new UUIDT().toString(),
+            name: 'test event hog flow',
+            status: 'active',
+            version: 1,
+            exit_condition: 'exit_only_at_end',
+            edges: [],
+            actions: [],
+            trigger: { type: 'event', filters: {} },
+        })
+
+        const globals = {
+            event: { event: '$conversation_quick_action_triggered', properties: { ticket_id: 'abc' } },
+        }
+
+        // Mirrors Django's mint (posthog/plugins/plugin_server_api.py) with the shared dev/test key.
+        // Secret via a variable (not inlined into jwt.sign) to match the reschedule test and avoid
+        // the hardcoded-jwt-secret semgrep rule.
+        const mintToken = (teamId: number, hogFlowId: string, secret = 'local-dev-workflows-manual-invocation-jwt') =>
+            jwt.sign({ team_id: teamId, hog_flow_id: hogFlowId }, secret, {
+                audience: 'posthog:workflows:manual_invocation',
+                expiresIn: '2m',
+            })
+        const authFor = (teamId: number, hogFlowId: string) => ({
+            Authorization: `Bearer ${mintToken(teamId, hogFlowId)}`,
+        })
+
+        beforeEach(() => {
+            mockQueueInvocations = jest.fn().mockResolvedValue(undefined)
+            api['hogflowQueue'] = { queueInvocations: mockQueueInvocations } as any
+        })
+
+        afterEach(() => {
+            // clearMocks only clears calls; restore spy implementations (watcher, rate limiter)
+            // so they don't leak into later tests in this file.
+            jest.restoreAllMocks()
+        })
+
+        it('runs any active workflow regardless of trigger type', async () => {
+            // Unlike scheduled_invocations, an event-triggered workflow is accepted here.
+            const hogFlow = await insertHogFlow(activeEventHogFlow())
+            const res = await supertest(app)
+                .post(`/api/projects/${hogFlow.team_id}/hog_flows/${hogFlow.id}/manual_invocations`)
+                .set(authFor(hogFlow.team_id, hogFlow.id))
+                .send({ globals })
+
+            expect(res.status).toEqual(200)
+            expect(res.body.status).toEqual('queued')
+            expect(mockQueueInvocations).toHaveBeenCalledTimes(1)
+        })
+
+        it('rejects an inactive workflow', async () => {
+            const hogFlow = await insertHogFlow({ ...activeEventHogFlow(), status: 'draft' })
+            const res = await supertest(app)
+                .post(`/api/projects/${hogFlow.team_id}/hog_flows/${hogFlow.id}/manual_invocations`)
+                .set(authFor(hogFlow.team_id, hogFlow.id))
+                .send({ globals })
+
+            expect(res.status).toEqual(400)
+            expect(res.body.error).toEqual('Workflow must be active')
+            expect(mockQueueInvocations).not.toHaveBeenCalled()
+        })
+
+        it('errors when the event globals are missing', async () => {
+            const hogFlow = await insertHogFlow(activeEventHogFlow())
+            const res = await supertest(app)
+                .post(`/api/projects/${hogFlow.team_id}/hog_flows/${hogFlow.id}/manual_invocations`)
+                .set(authFor(hogFlow.team_id, hogFlow.id))
+                .send({})
+
+            expect(res.status).toEqual(400)
+            expect(res.body.error).toEqual('Missing event')
+            expect(mockQueueInvocations).not.toHaveBeenCalled()
+        })
+
+        it('rejects malformed event properties instead of enqueueing a poison pill', async () => {
+            // A null/non-object properties would be durably enqueued and crash-loop the shared
+            // hogflow worker on dequeue (getGroupsForEvent dereferences properties['$groups']).
+            const hogFlow = await insertHogFlow(activeEventHogFlow())
+            const res = await supertest(app)
+                .post(`/api/projects/${hogFlow.team_id}/hog_flows/${hogFlow.id}/manual_invocations`)
+                .set(authFor(hogFlow.team_id, hogFlow.id))
+                .send({ globals: { event: { event: 'x', properties: null }, groups: { org: 'g' } } })
+
+            expect(res.status).toEqual(400)
+            expect(res.body.error).toEqual('event.properties must be an object')
+            expect(mockQueueInvocations).not.toHaveBeenCalled()
+        })
+
+        // The HTTP router accepts ~20MB bodies, so any field not validated or capped here would be
+        // durably enqueued into the shared hogflow queue.
+        const bigString = (length: number): string => 'x'.repeat(length)
+
+        it.each([
+            [
+                'an oversized event',
+                { globals: { event: { event: 'x', elements_chain: bigString(700_000) } } },
+                'Invocation payload is too large. Reduce the size of the event or variables.',
+            ],
+            [
+                'oversized variables',
+                { globals: { event: { event: 'x' } }, variables: { blob: bigString(200_000) } },
+                'variables must be an object within the size limit',
+            ],
+            [
+                'an invalid event uuid',
+                { globals: { event: { event: 'x', uuid: 'not-a-uuid' } } },
+                'event.uuid must be a valid UUID',
+            ],
+            [
+                'an invalid event timestamp',
+                { globals: { event: { event: 'x', timestamp: 'not-a-timestamp' } } },
+                'event.timestamp must be a valid ISO 8601 timestamp',
+            ],
+        ])('rejects %s instead of enqueueing it', async (_desc, body, expectedError) => {
+            const hogFlow = await insertHogFlow(activeEventHogFlow())
+            const res = await supertest(app)
+                .post(`/api/projects/${hogFlow.team_id}/hog_flows/${hogFlow.id}/manual_invocations`)
+                .set(authFor(hogFlow.team_id, hogFlow.id))
+                .send(body)
+
+            expect(res.status).toEqual(400)
+            expect(res.body.error).toEqual(expectedError)
+            expect(mockQueueInvocations).not.toHaveBeenCalled()
+        })
+
+        it('accepts properties and variables each just under their per-field cap', async () => {
+            // Guards the cap boundary: the whole-payload check must leave headroom so payloads
+            // within the per-field limits keep working.
+            const hogFlow = await insertHogFlow(activeEventHogFlow())
+            const res = await supertest(app)
+                .post(`/api/projects/${hogFlow.team_id}/hog_flows/${hogFlow.id}/manual_invocations`)
+                .set(authFor(hogFlow.team_id, hogFlow.id))
+                .send({
+                    globals: { event: { event: 'x', properties: { blob: bigString(127_000) } } },
+                    variables: { blob: bigString(127_000) },
+                })
+
+            expect(res.status).toEqual(200)
+            expect(res.body.status).toEqual('queued')
+            expect(mockQueueInvocations).toHaveBeenCalledTimes(1)
+        })
+
+        it('ignores caller-supplied person and groups', async () => {
+            // Only state is persisted on the enqueued invocation and the consumer re-resolves person
+            // and groups from state.event, so spoofed values must not reach the invocation.
+            const hogFlow = await insertHogFlow(activeEventHogFlow())
+            const res = await supertest(app)
+                .post(`/api/projects/${hogFlow.team_id}/hog_flows/${hogFlow.id}/manual_invocations`)
+                .set(authFor(hogFlow.team_id, hogFlow.id))
+                .send({
+                    globals: {
+                        event: { event: 'x', distinct_id: 'user-1', properties: { $groups: { org: 'org-1' } } },
+                        person: { id: 'spoofed-person', properties: { email: 'spoofed@example.com' } },
+                        groups: { org: { id: 'spoofed-org' } },
+                    },
+                })
+
+            expect(res.status).toEqual(200)
+            const enqueued = mockQueueInvocations.mock.calls[0][0][0]
+            expect(enqueued.person).toBeUndefined()
+            expect(enqueued.groups).toBeUndefined()
+            expect(enqueued.state.event.distinct_id).toEqual('user-1')
+            expect(enqueued.state.event.properties).toEqual({ $groups: { org: 'org-1' } })
+        })
+
+        it('fails closed when the manual invocation JWT key is not provisioned', async () => {
+            const hogFlow = await insertHogFlow(activeEventHogFlow())
+            const savedJwt = api['manualInvocationJwt']
+            api['manualInvocationJwt'] = null
+            try {
+                const res = await supertest(app)
+                    .post(`/api/projects/${hogFlow.team_id}/hog_flows/${hogFlow.id}/manual_invocations`)
+                    .set(authFor(hogFlow.team_id, hogFlow.id))
+                    .send({ globals })
+
+                expect(res.status).toEqual(503)
+                expect(mockQueueInvocations).not.toHaveBeenCalled()
+            } finally {
+                api['manualInvocationJwt'] = savedJwt
+            }
+        })
+
+        it('rejects a run when the per-workflow rate limit is exhausted', async () => {
+            // Manual runs must draw from the same token bucket as event-driven invocations, or the
+            // route becomes a rate-limit bypass that can monopolize shared worker capacity.
+            const hogFlow = await insertHogFlow(activeEventHogFlow())
+            jest.spyOn(api['hogFlowRateLimiter'], 'rateLimitGrouped').mockResolvedValue([
+                [hogFlow.id, { isRateLimited: true, tokens: 0 } as any],
+            ])
+
+            const res = await supertest(app)
+                .post(`/api/projects/${hogFlow.team_id}/hog_flows/${hogFlow.id}/manual_invocations`)
+                .set(authFor(hogFlow.team_id, hogFlow.id))
+                .send({ globals })
+
+            expect(res.status).toEqual(429)
+            expect(mockQueueInvocations).not.toHaveBeenCalled()
+        })
+
+        it('rejects a workflow the watcher has disabled', async () => {
+            const hogFlow = await insertHogFlow(activeEventHogFlow())
+            jest.spyOn(api['hogWatcher'], 'getEffectiveState').mockResolvedValue({
+                state: HogWatcherState.disabled,
+            } as any)
+
+            const res = await supertest(app)
+                .post(`/api/projects/${hogFlow.team_id}/hog_flows/${hogFlow.id}/manual_invocations`)
+                .set(authFor(hogFlow.team_id, hogFlow.id))
+                .send({ globals })
+
+            expect(res.status).toEqual(400)
+            expect(res.body.error).toEqual('Workflow is disabled due to repeated failures')
+            expect(mockQueueInvocations).not.toHaveBeenCalled()
+        })
+
+        it('rejects a request with no scoped token', async () => {
+            // Running a workflow executes its stored-secret actions, so the route must not fall back
+            // to the shared internal secret and an unauthenticated call has to 401.
+            const hogFlow = await insertHogFlow(activeEventHogFlow())
+            const res = await supertest(app)
+                .post(`/api/projects/${hogFlow.team_id}/hog_flows/${hogFlow.id}/manual_invocations`)
+                .send({ globals })
+
+            expect(res.status).toEqual(401)
+            expect(mockQueueInvocations).not.toHaveBeenCalled()
+        })
+
+        it('rejects a token minted for a different workflow', async () => {
+            // The claims pin the token to one team + workflow; a token for flow A must not run flow B.
+            const hogFlow = await insertHogFlow(activeEventHogFlow())
+            const res = await supertest(app)
+                .post(`/api/projects/${hogFlow.team_id}/hog_flows/${hogFlow.id}/manual_invocations`)
+                .set(authFor(hogFlow.team_id, new UUIDT().toString()))
+                .send({ globals })
+
+            expect(res.status).toEqual(401)
+            expect(mockQueueInvocations).not.toHaveBeenCalled()
+        })
+    })
+
     describe('hogflow in-flight count', () => {
         let countHogFlow: HogFlow
         let mockCountInFlightJobs: jest.Mock

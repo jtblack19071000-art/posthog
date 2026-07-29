@@ -2,6 +2,7 @@ import { DateTime } from 'luxon'
 import express from 'ultimate-express'
 
 import { ModifiedRequest } from '~/common/api/router'
+import { KeyedRateLimiterService } from '~/common/services/keyed-rate-limiter.service'
 import { logger } from '~/common/utils/logger'
 import { UUID, UUIDT, delay } from '~/common/utils/utils'
 import { PluginEvent } from '~/plugin-scaffold'
@@ -36,6 +37,7 @@ import {
 } from './services/hogflows/batch-resolver.types'
 import { HogFlowExecutorService, createHogFlowInvocation } from './services/hogflows/hogflow-executor.service'
 import { HogFlowManagerService } from './services/hogflows/hogflow-manager.service'
+import { checkHogFlowQuotaLimits } from './services/hogflows/hogflow-quota-limiting'
 import { matchesWaitUntilCondition } from './services/hogflows/hogflow-utils'
 import { InvocationResultsService } from './services/invocation-results.service'
 import { JobQueue } from './services/job-queue/job-queue.interface'
@@ -87,6 +89,8 @@ function sanitizeContentType(contentType: string | undefined, fallback: string):
 // actual send target — see `canDedupeByEmail`.
 const DEFAULT_EMAIL_TO_TEMPLATE_RE = /^\s*\{\{\s*person\.properties\.email\s*\}\}\s*$/
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
 function canDedupeByEmail(hogFlow: { actions?: unknown }): boolean {
     if (!Array.isArray(hogFlow.actions)) {
         return false
@@ -125,10 +129,16 @@ export class CdpApi {
     private batchExportHogFunctionService: BatchExportHogFunctionService
     private groupsManager: GroupsManagerService
     private batchResolverProducer: CyclotronV2JobProducer | null
+    // Same limiter name/config as HogFlowInvocationPipeline, so manual invocations draw from the
+    // same per-workflow token bucket as event-driven ones instead of bypassing it.
+    private hogFlowRateLimiter: KeyedRateLimiterService
     // Scoped auth for the reschedule_parked route (exempted from the shared internal-secret
     // middleware): Django mints per-call JWTs pinned to a team + workflow. Null when the key
     // isn't provisioned — the route then fails closed.
     private rescheduleJwt: JWT | null
+    // Scoped auth for the manual_invocations route, a separate per-purpose key from reschedule so
+    // a leak is confined to one audience. Null when unprovisioned, which makes the route fail closed.
+    private manualInvocationJwt: JWT | null
 
     constructor(
         private config: PluginsServerConfig,
@@ -177,8 +187,20 @@ export class CdpApi {
             this.invocationResultsService
         )
         this.batchResolverProducer = batchResolverProducer
+        this.hogFlowRateLimiter = new KeyedRateLimiterService(
+            {
+                name: 'hog-rate-limiter',
+                bucketSize: config.CDP_RATE_LIMITER_BUCKET_SIZE,
+                refillRate: config.CDP_RATE_LIMITER_REFILL_RATE,
+                ttlSeconds: config.CDP_RATE_LIMITER_TTL,
+            },
+            services.redis
+        )
         this.rescheduleJwt = config.WORKFLOWS_RESCHEDULE_JWT_SECRET
             ? new JWT(config.WORKFLOWS_RESCHEDULE_JWT_SECRET)
+            : null
+        this.manualInvocationJwt = config.WORKFLOWS_MANUAL_INVOCATION_JWT_SECRET
+            ? new JWT(config.WORKFLOWS_MANUAL_INVOCATION_JWT_SECRET)
             : null
     }
 
@@ -236,6 +258,10 @@ export class CdpApi {
         router.post(
             '/api/projects/:team_id/hog_flows/:id/scheduled_invocations',
             asyncHandler(this.postHogflowScheduledInvocation)
+        )
+        router.post(
+            '/api/projects/:team_id/hog_flows/:id/manual_invocations',
+            asyncHandler(this.postHogflowManualInvocation)
         )
         router.post(
             '/api/projects/:team_id/hog_flows/:id/batch_invocations/:parent_run_id',
@@ -743,6 +769,165 @@ export class CdpApi {
             res.json({ status: 'queued', invocation_id: invocation.id })
         } catch (e) {
             logger.error('Error handling hogflow scheduled invocation', { error: e })
+            res.status(500).json({ error: [e.message] })
+        }
+    }
+
+    // On-demand "run this workflow now" against a caller-synthesized event (e.g. a support agent
+    // running a workflow against a ticket). Not gated on trigger type, but still queues the full
+    // graph through the same cyclotron queue, so waits/delays/branches all work.
+    //
+    // Auth is a scoped JWT minted by Django per call, pinned to this team + workflow, never the
+    // fleet-wide internal secret: the route runs an arbitrary active workflow with its stored
+    // secrets, so a leaked token must be confined to one workflow. Fails closed when the key
+    // isn't provisioned.
+    private postHogflowManualInvocation = async (req: ModifiedRequest, res: express.Response): Promise<any> => {
+        try {
+            const { id, team_id } = req.params
+            const { variables } = req.body
+
+            logger.info('⚡️', 'Received hogflow manual invocation', { id, team_id })
+
+            if (!this.manualInvocationJwt) {
+                return res.status(503).json({
+                    error: 'Manual invocation auth not configured (WORKFLOWS_MANUAL_INVOCATION_JWT_SECRET unset)',
+                })
+            }
+            const authHeader = req.headers['authorization']
+            const token =
+                typeof authHeader === 'string' && authHeader.startsWith('Bearer ') ? authHeader.slice(7) : undefined
+            const claims = token
+                ? (this.manualInvocationJwt.verify(token, PosthogJwtAudience.WORKFLOWS_MANUAL_INVOCATION, {
+                      ignoreVerificationErrors: true,
+                  }) as { team_id?: number; hog_flow_id?: string } | undefined)
+                : undefined
+            // The claims pin the token to one team + workflow, so a leaked token can't run anything else.
+            if (!claims || claims.team_id !== parseInt(team_id) || claims.hog_flow_id !== id) {
+                return res.status(401).json({ error: 'Unauthorized: Invalid manual invocation token' })
+            }
+
+            const team = await this.deps.teamManager.getTeam(parseInt(team_id)).catch(() => null)
+            if (!team) {
+                return res.status(404).json({ error: 'Team not found' })
+            }
+
+            const hogFlow = await this.hogFlowManager.getHogFlow(id)
+            if (!hogFlow || hogFlow.team_id !== team.id) {
+                return res.status(404).json({ error: 'Workflow not found' })
+            }
+
+            if (hogFlow.status !== 'active') {
+                return res.status(400).json({ error: 'Workflow must be active' })
+            }
+
+            // This path enqueues directly (bypassing HogFlowInvocationPipeline), so re-apply the
+            // pipeline's safety gates: don't run a flow the watcher circuit breaker has disabled, and
+            // don't execute billable actions for a quota-limited team.
+            //
+            // Deliberately NOT re-applied, because a manual run is an explicit "run this now":
+            //   - Trigger filters: the run is unconditional by design (the pipeline's filter stage
+            //     decides whether an *event* should trigger a flow; here the caller already decided).
+            //   - Masking/dedup suppression: a manual run should fire even if an event-driven run was
+            //     recently masked, so we don't consult the masking store.
+            const watcherState = await this.hogWatcher.getEffectiveState(hogFlow.id)
+            if (watcherState.state === HogWatcherState.disabled) {
+                return res.status(400).json({ error: 'Workflow is disabled due to repeated failures' })
+            }
+            const quotaResult = await checkHogFlowQuotaLimits(hogFlow, team.id, this.deps.quotaLimiting)
+            if (quotaResult.isLimited) {
+                return res.status(429).json({ error: 'Team is over quota for the actions in this workflow' })
+            }
+            // Draw from the same per-workflow token bucket as the event pipeline, so repeated manual
+            // runs can't bypass the rate limit and monopolize shared worker capacity.
+            const [[, rateLimit]] = await this.hogFlowRateLimiter.rateLimitGrouped([{ id: hogFlow.id, cost: 1 }])
+            if (rateLimit.isRateLimited) {
+                return res.status(429).json({ error: 'Workflow is being run too frequently. Try again shortly.' })
+            }
+
+            const isPlainObject = (value: unknown): value is Record<string, any> =>
+                typeof value === 'object' && value !== null && !Array.isArray(value)
+
+            // Per-field caps on properties and variables, plus a whole-payload cap because the
+            // rebuilt event takes caller strings (url, elements_chain, distinct_id) verbatim. The
+            // whole-payload cap leaves headroom for both capped fields at their limit.
+            const MAX_PASSTHROUGH_BYTES = 128_000
+            const MAX_INVOCATION_BYTES = 3 * MAX_PASSTHROUGH_BYTES
+            const exceedsCap = (value: unknown, cap: number = MAX_PASSTHROUGH_BYTES): boolean =>
+                JSON.stringify(value ?? {}).length > cap
+
+            const rawGlobals = req.body.globals
+            const rawEvent = rawGlobals?.event
+            if (!rawEvent || typeof rawEvent.event !== 'string') {
+                return res.status(400).json({ error: 'Missing event' })
+            }
+            if (rawEvent.properties !== undefined && !isPlainObject(rawEvent.properties)) {
+                return res.status(400).json({ error: 'event.properties must be an object' })
+            }
+            if (rawEvent.properties !== undefined && exceedsCap(rawEvent.properties)) {
+                return res.status(400).json({ error: 'event.properties is too large' })
+            }
+            if (rawEvent.uuid != null && (typeof rawEvent.uuid !== 'string' || !UUID_RE.test(rawEvent.uuid))) {
+                return res.status(400).json({ error: 'event.uuid must be a valid UUID' })
+            }
+            if (
+                rawEvent.timestamp != null &&
+                (typeof rawEvent.timestamp !== 'string' || !DateTime.fromISO(rawEvent.timestamp).isValid)
+            ) {
+                return res.status(400).json({ error: 'event.timestamp must be a valid ISO 8601 timestamp' })
+            }
+            // Rebuild the event server-side rather than trusting the caller's shape verbatim: this
+            // payload is durably enqueued, and a malformed event (e.g. null properties) would
+            // poison the shared hogflow queue and crash-loop the worker for the whole partition.
+            const event: HogFunctionInvocationGlobals['event'] = {
+                uuid: rawEvent.uuid ?? new UUIDT().toString(),
+                event: rawEvent.event,
+                distinct_id: typeof rawEvent.distinct_id === 'string' ? rawEvent.distinct_id : `workflow-${hogFlow.id}`,
+                timestamp: rawEvent.timestamp ?? DateTime.now().toISO(),
+                url: typeof rawEvent.url === 'string' ? rawEvent.url : '',
+                properties: rawEvent.properties ?? {},
+                elements_chain: typeof rawEvent.elements_chain === 'string' ? rawEvent.elements_chain : '',
+            }
+
+            // Caller-supplied globals.person and globals.groups are accepted but ignored: only state
+            // is persisted on the enqueued invocation, so person and groups flow solely via
+            // event.distinct_id and event.properties.$groups, which the consumer re-resolves on dequeue.
+
+            const resolvedVariables = variables ?? rawGlobals?.variables ?? {}
+            // `variables` can arrive top-level or nested in globals; bound whichever we resolved,
+            // since it flows through mergedVariables into the durably-enqueued invocation.
+            if (!isPlainObject(resolvedVariables) || exceedsCap(resolvedVariables)) {
+                return res.status(400).json({ error: 'variables must be an object within the size limit' })
+            }
+            const triggerGlobals: HogFunctionInvocationGlobals = {
+                event,
+                project: {
+                    id: team.id,
+                    name: team.name,
+                    url: `${this.config.SITE_URL ?? 'http://localhost:8000'}/project/${team.id}`,
+                },
+                variables: resolvedVariables,
+            }
+
+            if (exceedsCap(triggerGlobals, MAX_INVOCATION_BYTES)) {
+                return res.status(400).json({
+                    error: 'Invocation payload is too large. Reduce the size of the event or variables.',
+                })
+            }
+
+            const filterGlobals = convertToHogFunctionFilterGlobal({
+                event,
+                person: undefined,
+                groups: {},
+                variables: resolvedVariables,
+            })
+
+            const invocation = createHogFlowInvocation(triggerGlobals, hogFlow, filterGlobals)
+
+            await this.hogflowQueue.queueInvocations([invocation])
+
+            res.json({ status: 'queued', invocation_id: invocation.id })
+        } catch (e) {
+            logger.error('Error handling hogflow manual invocation', { error: e })
             res.status(500).json({ error: [e.message] })
         }
     }
