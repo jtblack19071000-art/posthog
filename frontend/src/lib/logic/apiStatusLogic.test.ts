@@ -80,6 +80,35 @@ describe('apiStatusLogic', () => {
         })
     })
 
+    describe('connection issue self-healing', () => {
+        it('clears the connection banner once a recovery probe reaches the server', async () => {
+            useMocks({
+                get: {
+                    '/_preflight/': () => [200, { django: true }],
+                },
+            })
+            // Don't mount the common logics — their own boot requests would incidentally clear the
+            // banner, hiding whether the recovery probe itself is doing the healing.
+            initKeaTests(false)
+            logic = apiStatusLogic()
+            logic.mount()
+
+            // Raise the banner, which arms the recovery loop.
+            logic.actions.setInternetConnectionIssue(true)
+
+            // Simulate connectivity returning: the browser `online` event fires an immediate probe,
+            // whose successful response heals the banner without a reload or user action. (The
+            // fallback poll does the same thing on a jittered interval when the app is fully idle.)
+            await expectLogic(logic, () => {
+                window.dispatchEvent(new Event('online'))
+            }).toDispatchActions([
+                (action) => action.type === logic.actionTypes.setInternetConnectionIssue && !action.payload.issue,
+            ])
+
+            expect(logic.values.internetConnectionIssue).toBe(false)
+        })
+    })
+
     describe('read-only impersonation 403 handling', () => {
         const READ_ONLY_DETAIL = 'This action is not allowed during read-only user impersonation.'
 

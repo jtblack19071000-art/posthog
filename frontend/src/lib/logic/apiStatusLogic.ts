@@ -35,6 +35,13 @@ export interface apiStatusLogicActions {
 
 export type apiStatusLogicType = MakeLogicType<apiStatusLogicValues, apiStatusLogicActions>
 
+// Fallback poll cadence while the "trouble connecting" banner is showing — only needed when the
+// app is idle and makes no requests of its own (any real request already clears the banner via
+// onApiResponse). Jittered so clients that dropped together (e.g. a brief backend blip) don't all
+// retry in lockstep and stampede the recovering server.
+const CONNECTION_RECOVERY_POLL_MS = 15000
+const CONNECTION_RECOVERY_POLL_JITTER_MS = 5000
+
 export const apiStatusLogic = kea<apiStatusLogicType>([
     path(['lib', 'apiStatusLogic']),
     actions({
@@ -74,6 +81,43 @@ export const apiStatusLogic = kea<apiStatusLogicType>([
         ],
     }),
     listeners(({ cache, actions, values }) => ({
+        setInternetConnectionIssue: ({ issue }) => {
+            // Every api request already clears the banner on a successful response via onApiResponse
+            // below, so ordinary app traffic heals it on its own. This loop only covers the idle
+            // case — no requests in flight — by probing a cheap endpoint until connectivity returns.
+            if (issue && !cache.connectionRecoveryActive) {
+                cache.connectionRecoveryActive = true
+                cache.disposables.add(() => {
+                    // _preflight is cheap and unauthenticated; ignore the outcome — onApiResponse
+                    // observes the underlying fetch and clears the flag on any ok response, exactly
+                    // as it does for every other request the app makes.
+                    const probe = (): void => void api.get('_preflight/').catch(() => {})
+                    let pollTimer: number | undefined
+                    const scheduleNextProbe = (): void => {
+                        const delay = CONNECTION_RECOVERY_POLL_MS + Math.random() * CONNECTION_RECOVERY_POLL_JITTER_MS
+                        pollTimer = window.setTimeout(() => {
+                            probe()
+                            scheduleNextProbe()
+                        }, delay)
+                    }
+                    // The browser fires `online` the instant this client's connectivity returns —
+                    // probe right away. These events are naturally staggered per client, so unlike
+                    // the poll they don't need jitter to avoid a stampede.
+                    const onOnline = (): void => probe()
+                    window.addEventListener('online', onOnline)
+                    scheduleNextProbe()
+                    return () => {
+                        if (pollTimer !== undefined) {
+                            window.clearTimeout(pollTimer)
+                        }
+                        window.removeEventListener('online', onOnline)
+                    }
+                }, 'connectionRecovery')
+            } else if (!issue && cache.connectionRecoveryActive) {
+                cache.connectionRecoveryActive = false
+                cache.disposables.dispose('connectionRecovery')
+            }
+        },
         onApiResponse: async ({ response, error }, breakpoint) => {
             if (error || !response?.status) {
                 await breakpoint(50)
