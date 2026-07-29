@@ -5,6 +5,7 @@ import html as html_mod
 import unicodedata
 from collections.abc import Iterable
 from typing import Any
+from uuid import UUID
 
 JSON = dict[str, Any]
 
@@ -28,6 +29,18 @@ _RE_SINGLE_NEWLINE = re.compile(r"(?<!\n)\n(?!\n)")
 _RE_MD_ESCAPE = re.compile(r"([\\`*_{}\[\]()#+\-.!|])")
 _RE_ALT_ESCAPE = re.compile(r"([\\\]])")
 _RE_SLACK_EMOJI = re.compile(r":([a-z0-9_+\-]+):")
+_RE_MRKDWN_BLOCKQUOTE_UNESCAPE = re.compile(r"^&gt;", re.MULTILINE)
+
+
+def escape_slack_mrkdwn(text: str) -> str:
+    """Escape Slack mrkdwn control characters in user-supplied text.
+
+    Unescaped `<...>` sequences are live in mrkdwn: `<!channel>` broadcasts,
+    `<@U…>` pings a user, and `<url|label>` renders a disguised link.
+    """
+    if not text:
+        return ""
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
 def _slack_unicode_to_char(unicode_hex: str) -> str | None:
@@ -158,12 +171,23 @@ def strip_slack_user_mentions(text: str) -> str:
     return _RE_SLACK_USER_MENTION.sub("", text)
 
 
-def content_to_slack_mrkdwn(content: str) -> str:
-    """Convert markdown comment content to Slack mrkdwn text."""
+def content_to_slack_mrkdwn(content: str, organization_id: str | UUID | None = None) -> str:
+    """Convert markdown comment content to Slack mrkdwn text.
+
+    ``organization_id`` scopes ``@member:<uuid>`` resolution. The marker is author-controlled and
+    the rendered text lands in someone's Slack workspace, so an unscoped lookup would let a comment
+    pull a name or email out of another organization. Without an organization every marker falls
+    back to the generic "@teammate".
+    """
     if not content:
         return ""
 
-    text = content
+    # Escape mrkdwn control chars up front so user content can't inject links,
+    # user mentions, or <!channel>-style broadcasts. The conversions below
+    # generate their own <url|label> constructs on top of the escaped text.
+    text = escape_slack_mrkdwn(content)
+    # Markdown blockquote markers double as (inert) mrkdwn quotes — keep them.
+    text = _RE_MRKDWN_BLOCKQUOTE_UNESCAPE.sub(">", text)
 
     text = _RE_MD_IMAGE.sub(r"<\2|\1>", text)
 
@@ -183,10 +207,12 @@ def content_to_slack_mrkdwn(content: str) -> str:
 
     def resolve_mention(match: re.Match) -> str:
         uuid_str = match.group(1)
+        if organization_id is None:
+            return "@teammate"
         try:
             from posthog.models import User
 
-            user = User.objects.filter(uuid=uuid_str).first()
+            user = User.objects.filter(uuid=uuid_str, organization_membership__organization_id=organization_id).first()
             if user:
                 name = f"{user.first_name} {user.last_name}".strip() or user.email
                 return f"@{name}"
@@ -704,10 +730,15 @@ def rich_content_to_html(rich_content: JSON | None) -> str:
 
 
 def rich_content_to_slack_payload(
-    rich_content: JSON | None, fallback_content: str, include_images: bool = True
+    rich_content: JSON | None,
+    fallback_content: str,
+    include_images: bool = True,
+    organization_id: str | UUID | None = None,
 ) -> tuple[str, list[JSON] | None]:
     """
     Convert outbound app message to Slack payload fields.
+
+    ``organization_id`` scopes mention resolution — see content_to_slack_mrkdwn.
 
     Returns:
     - text (always present, used as fallback for notifications/older clients)
@@ -718,6 +749,6 @@ def rich_content_to_slack_payload(
         if blocks:
             markdown_text = rich_content_to_markdown(rich_content, include_images=include_images)
             source_content = markdown_text or fallback_content
-            return content_to_slack_mrkdwn(source_content), blocks
+            return content_to_slack_mrkdwn(source_content, organization_id), blocks
 
-    return content_to_slack_mrkdwn(fallback_content), None
+    return content_to_slack_mrkdwn(fallback_content, organization_id), None
