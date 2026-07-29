@@ -638,6 +638,7 @@ the row lists both.
 | wrike                            | HTTP                        | requests                                                        | ✅                          |
 | writesonic                       | HTTP                        | requests                                                        | ✅                          |
 | wufoo                            | HTTP                        | requests                                                        | ✅                          |
+| xero                             | HTTP                        | requests                                                        | ✅                          |
 | xmatters                         | HTTP                        | requests                                                        | ✅                          |
 | yousign                          | HTTP + Webhook              | requests + `rest_source.RESTClient` + `WebhookSourceManager`    | ✅ (pull) / ➖ (webhook)    |
 | zapier_supported_storage         | HTTP                        | requests                                                        | ✅                          |
@@ -1393,7 +1394,6 @@ doesn't conflict with concurrent PRs.
 - world_bank
 - wufoo
 - xendit
-- xero
 - xsolla
 - yahoo_finance
 - yandex_metrica
