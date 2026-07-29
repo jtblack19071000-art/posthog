@@ -12,6 +12,11 @@ from products.error_tracking.backend.temporal.recommendations_refresh import (
     get_team_batches_activity,
     refresh_recommendations_batch_activity,
 )
+from products.error_tracking.backend.temporal.source_migration import (
+    ACTIVITIES as SOURCE_MIGRATION_ACTIVITIES,
+    WORKFLOWS as SOURCE_MIGRATION_WORKFLOWS,
+    ErrorTrackingMigrationWorkflow,
+)
 from products.error_tracking.backend.temporal.spike_event_cleanup import (
     ACTIVITIES as SPIKE_EVENT_ACTIVITIES,
     WORKFLOWS as SPIKE_EVENT_WORKFLOWS,
@@ -32,9 +37,19 @@ from products.error_tracking.backend.temporal.weekly_digest import (
     send_org_digest_activity,
 )
 
-WORKFLOWS = SYMBOL_SET_WORKFLOWS + SPIKE_EVENT_WORKFLOWS + RECOMMENDATIONS_REFRESH_WORKFLOWS + WEEKLY_DIGEST_WORKFLOWS
+WORKFLOWS = (
+    SYMBOL_SET_WORKFLOWS
+    + SPIKE_EVENT_WORKFLOWS
+    + RECOMMENDATIONS_REFRESH_WORKFLOWS
+    + WEEKLY_DIGEST_WORKFLOWS
+    + SOURCE_MIGRATION_WORKFLOWS
+)
 ACTIVITIES = (
-    SYMBOL_SET_ACTIVITIES + SPIKE_EVENT_ACTIVITIES + RECOMMENDATIONS_REFRESH_ACTIVITIES + WEEKLY_DIGEST_ACTIVITIES
+    SYMBOL_SET_ACTIVITIES
+    + SPIKE_EVENT_ACTIVITIES
+    + RECOMMENDATIONS_REFRESH_ACTIVITIES
+    + WEEKLY_DIGEST_ACTIVITIES
+    + SOURCE_MIGRATION_ACTIVITIES
 )
 
 __all__ = [
@@ -48,6 +63,7 @@ __all__ = [
     "ErrorTrackingRecommendationsRefreshWorkflow",
     "ErrorTrackingSpikeEventCleanupWorkflow",
     "ErrorTrackingSymbolSetCleanupWorkflow",
+    "ErrorTrackingMigrationWorkflow",
     "ErrorTrackingWeeklyDigestWorkflow",
     "cleanup_spike_events_activity",
     "cleanup_symbol_sets_activity",

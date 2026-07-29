@@ -25126,6 +25126,110 @@ export namespace Schemas {
       config?: ErrorTrackingListWidgetConfig;
     }
 
+    /**
+     * * `sentry` - Sentry
+     */
+    export type ErrorTrackingMigrationSourceTypeEnum = typeof ErrorTrackingMigrationSourceTypeEnum[keyof typeof ErrorTrackingMigrationSourceTypeEnum];
+
+
+    export const ErrorTrackingMigrationSourceTypeEnum = {
+      Sentry: 'sentry',
+    } as const;
+
+    /**
+     * * `created` - Created
+     * * `syncing` - Syncing
+     * * `importing` - Importing
+     * * `finalizing` - Finalizing
+     * * `completed` - Completed
+     * * `failed` - Failed
+     * * `cancelled` - Cancelled
+     */
+    export type ErrorTrackingMigrationStatusEnum = typeof ErrorTrackingMigrationStatusEnum[keyof typeof ErrorTrackingMigrationStatusEnum];
+
+
+    export const ErrorTrackingMigrationStatusEnum = {
+      Created: 'created',
+      Syncing: 'syncing',
+      Importing: 'importing',
+      Finalizing: 'finalizing',
+      Completed: 'completed',
+      Failed: 'failed',
+      Cancelled: 'cancelled',
+    } as const;
+
+    export interface MigrationConfig {
+      /**
+         * Source organization identifier. Required for Sentry migrations; namespaces imported issue fingerprints.
+         * @maxLength 200
+         */
+      org_slug?: string;
+      /**
+         * Only import source events created at or after this time. Omit to import everything retained.
+         * @nullable
+         */
+      date_from?: string | null;
+      /**
+         * Only import source events created before this time. Omit for no upper bound.
+         * @nullable
+         */
+      date_to?: string | null;
+      /** Only import events belonging to source issues in these statuses (source-specific values, e.g. Sentry's unresolved/resolved/ignored). Omit to import all issues. */
+      issue_statuses?: string[];
+      /** Sentry only: restrict the import to these project slugs. Omit to import every project. */
+      sentry_project_slugs?: string[];
+    }
+
+    export interface MigrationState {
+      /** Total source issues matched by the migration's filters. */
+      issues_total?: number;
+      /** Total source events matched by the migration's filters. */
+      events_total?: number;
+      /** Events successfully submitted to ingestion so far. */
+      events_emitted?: number;
+      /** Events dropped by ingestion (for example, exceptions quota exceeded). */
+      events_dropped?: number;
+    }
+
+    export interface ErrorTrackingMigration {
+      /** Unique id of the migration. */
+      readonly id: string;
+      /** External error tracker the data is imported from.
+       *
+       * * `sentry` - Sentry */
+      readonly source_type: ErrorTrackingMigrationSourceTypeEnum;
+      /** Current phase of the migration.
+       *
+       * * `created` - Created
+       * * `syncing` - Syncing
+       * * `importing` - Importing
+       * * `finalizing` - Finalizing
+       * * `completed` - Completed
+       * * `failed` - Failed
+       * * `cancelled` - Cancelled */
+      readonly status: ErrorTrackingMigrationStatusEnum;
+      /** Id of the data warehouse source feeding the migration. */
+      readonly external_data_source_id: string;
+      /** Source-specific settings and import scope filters. */
+      readonly config: MigrationConfig;
+      /** Progress counters, updated as the import runs. */
+      readonly state: MigrationState;
+      /**
+         * Id of the code migration agent task, when one was started from this migration.
+         * @nullable
+         */
+      readonly code_migration_task_id: string | null;
+      /**
+         * Human-readable error when the migration failed.
+         * @nullable
+         */
+      readonly latest_error: string | null;
+      /** When the migration was created. */
+      readonly created_at: string;
+      /** When the migration last changed. */
+      readonly updated_at: string;
+    }
+
     export interface ErrorTrackingRecommendation {
       /** Recommendation UUID. */
       id: string;
@@ -40059,6 +40163,22 @@ export namespace Schemas {
       Retention: 'retention',
     } as const;
 
+    export interface MigrationAttachCodeMigration {
+      /** Id of the wizard cloud-run task performing the SDK code migration. */
+      task_id: string;
+    }
+
+    export interface MigrationCreateRequest {
+      /** External error tracker to migrate from.
+       *
+       * * `sentry` - Sentry */
+      source_type: ErrorTrackingMigrationSourceTypeEnum;
+      /** Id of an existing data warehouse source of the matching type to import from. The schemas the migration reads must be enabled on it. */
+      external_data_source_id: string;
+      /** Source-specific settings and optional import scope filters. Sentry migrations require org_slug. */
+      config?: MigrationConfig;
+    }
+
     export interface MinimalPerson {
       /** Numeric person ID. */
       readonly id: number;
@@ -42237,6 +42357,15 @@ export namespace Schemas {
       /** @nullable */
       previous?: string | null;
       results: ErrorTrackingIssueRead[];
+    }
+
+    export interface PaginatedErrorTrackingMigrationList {
+      count: number;
+      /** @nullable */
+      next?: string | null;
+      /** @nullable */
+      previous?: string | null;
+      results: ErrorTrackingMigration[];
     }
 
     export interface PaginatedErrorTrackingRecommendationList {
@@ -75645,6 +75774,17 @@ export namespace Schemas {
     };
 
     export type ErrorTrackingIssuesListParams = {
+    /**
+     * Number of results to return per page.
+     */
+    limit?: number;
+    /**
+     * The initial index from which to return the results.
+     */
+    offset?: number;
+    };
+
+    export type ErrorTrackingMigrationsListParams = {
     /**
      * Number of results to return per page.
      */

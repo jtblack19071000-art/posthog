@@ -7,6 +7,7 @@ from products.error_tracking.backend.presentation.views import (
     ErrorTrackingFingerprintViewSet,
     ErrorTrackingGroupingRuleViewSet,
     ErrorTrackingIssueViewSet,
+    ErrorTrackingMigrationViewSet,
     ErrorTrackingQueryViewSet,
     ErrorTrackingRecommendationViewSet,
     ErrorTrackingReleaseViewSet,
@@ -103,5 +104,11 @@ def register_routes(routers: RouterRegistry) -> None:
         r"error_tracking/git-provider-file-links",
         GitProviderFileLinksViewSet,
         "project_error_tracking_git_provider_file_links",
+        ["team_id"],
+    )
+    routers.projects.register(
+        r"error_tracking/migrations",
+        ErrorTrackingMigrationViewSet,
+        "project_error_tracking_migration",
         ["team_id"],
     )

@@ -41,6 +41,8 @@ import type {
     ErrorTrackingIssuesListParams,
     ErrorTrackingIssuesListQueryRequestApi,
     ErrorTrackingIssuesListResponseApi,
+    ErrorTrackingMigrationApi,
+    ErrorTrackingMigrationsListParams,
     ErrorTrackingRecommendationApi,
     ErrorTrackingRecommendationsListParams,
     ErrorTrackingReleaseApi,
@@ -65,11 +67,14 @@ import type {
     ErrorTrackingSymbolSetFinishUploadApi,
     ErrorTrackingSymbolSetsListParams,
     GitProviderFileLinkResolveResponseApi,
+    MigrationAttachCodeMigrationApi,
+    MigrationCreateRequestApi,
     PaginatedErrorTrackingAssignmentRuleListApi,
     PaginatedErrorTrackingBypassRuleListApi,
     PaginatedErrorTrackingExternalReferenceResultListApi,
     PaginatedErrorTrackingFingerprintListApi,
     PaginatedErrorTrackingIssueReadListApi,
+    PaginatedErrorTrackingMigrationListApi,
     PaginatedErrorTrackingRecommendationListApi,
     PaginatedErrorTrackingReleaseListApi,
     PaginatedErrorTrackingSpikeEventListApi,
@@ -964,6 +969,112 @@ export const errorTrackingIssuesValuesRetrieve = async (projectId: string, optio
     return apiMutator<void>(getErrorTrackingIssuesValuesRetrieveUrl(projectId), {
         ...options,
         method: 'GET',
+    })
+}
+
+export const getErrorTrackingMigrationsListUrl = (projectId: string, params?: ErrorTrackingMigrationsListParams) => {
+    const normalizedParams = new URLSearchParams()
+
+    Object.entries(params || {}).forEach(([key, value]) => {
+        if (value !== undefined) {
+            normalizedParams.append(key, value === null ? 'null' : String(value))
+        }
+    })
+
+    const stringifiedParams = normalizedParams.toString()
+
+    return stringifiedParams.length > 0
+        ? `/api/projects/${projectId}/error_tracking/migrations/?${stringifiedParams}`
+        : `/api/projects/${projectId}/error_tracking/migrations/`
+}
+
+export const errorTrackingMigrationsList = async (
+    projectId: string,
+    params?: ErrorTrackingMigrationsListParams,
+    options?: RequestInit
+): Promise<PaginatedErrorTrackingMigrationListApi> => {
+    return apiMutator<PaginatedErrorTrackingMigrationListApi>(getErrorTrackingMigrationsListUrl(projectId, params), {
+        ...options,
+        method: 'GET',
+    })
+}
+
+export const getErrorTrackingMigrationsCreateUrl = (projectId: string) => {
+    return `/api/projects/${projectId}/error_tracking/migrations/`
+}
+
+/**
+ * Imports issues and events from a synced data warehouse source into error tracking.
+ * @summary Start an error tracking migration
+ */
+export const errorTrackingMigrationsCreate = async (
+    projectId: string,
+    migrationCreateRequestApi: MigrationCreateRequestApi,
+    options?: RequestInit
+): Promise<ErrorTrackingMigrationApi> => {
+    return apiMutator<ErrorTrackingMigrationApi>(getErrorTrackingMigrationsCreateUrl(projectId), {
+        ...options,
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...options?.headers },
+        body: JSON.stringify(migrationCreateRequestApi),
+    })
+}
+
+export const getErrorTrackingMigrationsRetrieveUrl = (projectId: string, id: string) => {
+    return `/api/projects/${projectId}/error_tracking/migrations/${id}/`
+}
+
+export const errorTrackingMigrationsRetrieve = async (
+    projectId: string,
+    id: string,
+    options?: RequestInit
+): Promise<ErrorTrackingMigrationApi> => {
+    return apiMutator<ErrorTrackingMigrationApi>(getErrorTrackingMigrationsRetrieveUrl(projectId, id), {
+        ...options,
+        method: 'GET',
+    })
+}
+
+export const getErrorTrackingMigrationsAttachCodeMigrationCreateUrl = (projectId: string, id: string) => {
+    return `/api/projects/${projectId}/error_tracking/migrations/${id}/attach_code_migration/`
+}
+
+/**
+ * Records the wizard cloud-run task that migrates the project's code off the source SDK.
+ * @summary Attach a code migration task
+ */
+export const errorTrackingMigrationsAttachCodeMigrationCreate = async (
+    projectId: string,
+    id: string,
+    migrationAttachCodeMigrationApi: MigrationAttachCodeMigrationApi,
+    options?: RequestInit
+): Promise<ErrorTrackingMigrationApi> => {
+    return apiMutator<ErrorTrackingMigrationApi>(
+        getErrorTrackingMigrationsAttachCodeMigrationCreateUrl(projectId, id),
+        {
+            ...options,
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', ...options?.headers },
+            body: JSON.stringify(migrationAttachCodeMigrationApi),
+        }
+    )
+}
+
+export const getErrorTrackingMigrationsCancelCreateUrl = (projectId: string, id: string) => {
+    return `/api/projects/${projectId}/error_tracking/migrations/${id}/cancel/`
+}
+
+/**
+ * @summary Cancel an error tracking migration
+ */
+export const errorTrackingMigrationsCancelCreate = async (
+    projectId: string,
+    id: string,
+    options?: RequestInit
+): Promise<ErrorTrackingMigrationApi> => {
+    return apiMutator<ErrorTrackingMigrationApi>(getErrorTrackingMigrationsCancelCreateUrl(projectId, id), {
+        ...options,
+        method: 'POST',
     })
 }
 

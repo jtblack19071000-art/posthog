@@ -428,6 +428,64 @@ export const ErrorTrackingIssuesBulkCreateBody = /* @__PURE__ */ zod
     .describe('Read-only serializer for issue contract types returned by the facade.')
 
 /**
+ * Imports issues and events from a synced data warehouse source into error tracking.
+ * @summary Start an error tracking migration
+ */
+export const errorTrackingMigrationsCreateBodyConfigOneOrgSlugMax = 200
+
+export const ErrorTrackingMigrationsCreateBody = /* @__PURE__ */ zod.object({
+    source_type: zod
+        .enum(['sentry'])
+        .describe('\* `sentry` - Sentry')
+        .describe('External error tracker to migrate from.\n\n\* `sentry` - Sentry'),
+    external_data_source_id: zod
+        .uuid()
+        .describe(
+            'Id of an existing data warehouse source of the matching type to import from. The schemas the migration reads must be enabled on it.'
+        ),
+    config: zod
+        .object({
+            org_slug: zod
+                .string()
+                .max(errorTrackingMigrationsCreateBodyConfigOneOrgSlugMax)
+                .optional()
+                .describe(
+                    'Source organization identifier. Required for Sentry migrations; namespaces imported issue fingerprints.'
+                ),
+            date_from: zod.iso
+                .datetime({ offset: true })
+                .nullish()
+                .describe(
+                    'Only import source events created at or after this time. Omit to import everything retained.'
+                ),
+            date_to: zod.iso
+                .datetime({ offset: true })
+                .nullish()
+                .describe('Only import source events created before this time. Omit for no upper bound.'),
+            issue_statuses: zod
+                .array(zod.string())
+                .optional()
+                .describe(
+                    "Only import events belonging to source issues in these statuses (source-specific values, e.g. Sentry's unresolved\/resolved\/ignored). Omit to import all issues."
+                ),
+            sentry_project_slugs: zod
+                .array(zod.string())
+                .optional()
+                .describe('Sentry only: restrict the import to these project slugs. Omit to import every project.'),
+        })
+        .optional()
+        .describe('Source-specific settings and optional import scope filters. Sentry migrations require org_slug.'),
+})
+
+/**
+ * Records the wizard cloud-run task that migrates the project's code off the source SDK.
+ * @summary Attach a code migration task
+ */
+export const ErrorTrackingMigrationsAttachCodeMigrationCreateBody = /* @__PURE__ */ zod.object({
+    task_id: zod.uuid().describe('Id of the wizard cloud-run task performing the SDK code migration.'),
+})
+
+/**
  * Fetch one error tracking issue with impact counts, top in_app frame, latest release, and optional sparkline.
  * @summary Get compact error tracking issue details
  */
