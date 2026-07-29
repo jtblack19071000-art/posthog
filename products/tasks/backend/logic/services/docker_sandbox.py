@@ -66,6 +66,7 @@ logger = logging.getLogger(__name__)
 DEFAULT_IMAGE_NAME = "posthog-sandbox-base"
 NOTEBOOK_IMAGE_NAME = "posthog-sandbox-notebook"
 PI_IMAGE_NAME = "posthog-sandbox-pi"
+AUTORESEARCH_IMAGE_NAME = "posthog-sandbox-autoresearch"
 STREAMLIT_IMAGE_NAME = "posthog-sandbox-streamlit"
 SLIM_IMAGE_NAME = "posthog-sandbox-slim"
 
@@ -322,6 +323,17 @@ class DockerSandbox(SandboxBase):
                 build_args={"BASE_IMAGE": DEFAULT_IMAGE_NAME},
             )
             return PI_IMAGE_NAME
+
+        if template == SandboxTemplate.AUTORESEARCH_BASE:
+            autoresearch_dockerfile = os.path.join(
+                settings.BASE_DIR, "products/tasks/backend/sandbox/images/Dockerfile.sandbox-autoresearch"
+            )
+            DockerSandbox._build_image_if_needed(
+                AUTORESEARCH_IMAGE_NAME,
+                autoresearch_dockerfile,
+                build_args={"BASE_IMAGE": DEFAULT_IMAGE_NAME},
+            )
+            return AUTORESEARCH_IMAGE_NAME
 
         local_monorepo_root = DockerSandbox._get_local_posthog_code_root()
         if local_monorepo_root:
@@ -867,7 +879,9 @@ class DockerSandbox(SandboxBase):
         if result.exit_code != 0:
             logger.warning(f"Agent-server process failed to launch in sandbox {self.id}: {result.stderr}")
             return False
-        return self._wait_for_health_check(max_attempts=20)
+        # 30s: cold boots on a loaded host regularly exceed 10s, and a too-short window
+        # makes the Temporal retry race the still-booting server for the port.
+        return self._wait_for_health_check(max_attempts=60)
 
     def _install_gh_guard(self) -> None:
         """Install the gh PATH shim at runtime so it's present regardless of image age.
@@ -987,6 +1001,13 @@ class DockerSandbox(SandboxBase):
         )
 
         logger.info(f"Starting agent-server in sandbox {self.id} for {repository or 'no-repo'}")
+
+        # A previous attempt of the Temporal activity may have launched a server whose
+        # boot outlived that attempt's health window. Launching again would crash with
+        # EADDRINUSE against the now-live server (and truncate its log), so reuse it.
+        if wait_for_health and self._wait_for_health_check(max_attempts=1):
+            logger.info(f"Agent-server already healthy on port {self._host_port}; skipping relaunch")
+            return
 
         if not wait_for_health:
             result = self.execute(command, timeout_seconds=30)
