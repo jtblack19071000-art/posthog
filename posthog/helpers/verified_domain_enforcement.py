@@ -1,0 +1,71 @@
+import structlog
+from loginas.utils import is_impersonated_session
+from rest_framework.exceptions import PermissionDenied
+from rest_framework.request import Request
+
+from posthog.helpers.two_factor_session import is_path_whitelisted
+from posthog.models.organization_domain import OrganizationDomain
+from posthog.models.user import User
+
+logger = structlog.get_logger(__name__)
+
+VERIFIED_DOMAIN_REQUIRED_ERROR = (
+    "Your organization only allows members with a verified email domain. Contact your organization's admin for access."
+)
+
+
+def enforce_verified_domain(request: Request, user: User) -> None:
+    """
+    Deny requests from members whose email is outside their current organization's verified domains,
+    so enabling the setting cuts off sessions that are already live. The authoritative boundary is
+    `VerifiedDomainEnforcementPermission`, which checks the URL-resolved organization and covers
+    non-session authenticators too.
+
+    Unlike the 2FA check next to this one, SSO sessions are not exempt: an IdP login proves who the
+    user is, not that the organization admits their email domain.
+    """
+    if is_path_whitelisted(request.path):
+        return
+
+    if is_impersonated_session(request._request):
+        return
+
+    if OrganizationDomain.objects.is_access_blocked_by_domain_enforcement(user):
+        raise PermissionDenied(detail=VERIFIED_DOMAIN_REQUIRED_ERROR, code="verified_domain_required")
+
+
+def resolve_login_organization(user: User) -> bool:
+    """
+    Settle which organization `user` lands in, and return whether they may log in at all.
+
+    Login is only refused when no organization admits their email domain, because otherwise one
+    organization enabling enforcement would lock a member out of the others. When the current
+    organization no longer admits them, they're moved to one that does.
+    """
+    if not OrganizationDomain.objects.is_access_blocked_by_domain_enforcement(user):
+        return True
+
+    permitted_organization = next(
+        (
+            organization
+            for organization in user.organizations.all()
+            if not OrganizationDomain.objects.is_email_blocked_by_domain_enforcement(user.email, organization)
+        ),
+        None,
+    )
+    if permitted_organization is None:
+        return False
+
+    logger.info(
+        "domain_enforcement_moved_user_to_permitted_organization",
+        user_id=user.pk,
+        organization=str(permitted_organization.id),
+    )
+    user.current_organization = permitted_organization
+    user.current_team = permitted_organization.teams.first()
+    user.save(update_fields=["current_organization", "current_team"])
+    # `user.organization` / `user.team` are cached properties, already read above with the blocked
+    # organization; drop the cached values so later code in this request sees the new one.
+    user.__dict__.pop("organization", None)
+    user.__dict__.pop("team", None)
+    return True
