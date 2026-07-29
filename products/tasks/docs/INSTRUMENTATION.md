@@ -80,8 +80,9 @@ Tracked when `TaskRun.mark_completed()` is called. Additional properties:
 
 ### `task_run_failed`
 
-Captured exactly once per failed run, by whichever component performs the DB transition to `FAILED`:
+Captured once per DB transition to `FAILED`, by whichever component performs it:
 `TaskRun.mark_failed()` (janitor sweeps via the facade), the `update_task_run_status` Temporal activity (workflow failures), the facade run PATCH path (agent-reported failures), or `_terminalize_unstarted_task_run` (workflow dispatch failures).
+Known gap: the zombie-run reap in `loop_runs.py::fire_loop` bulk-updates stale runs to `FAILED` without capturing, so the documented `stale_run_reaped` value below never actually appears.
 Additional properties:
 
 | Property           | Type    | Description                                                                                                                                                                                                    |
@@ -89,6 +90,27 @@ Additional properties:
 | `error_type`       | `str`   | Stable failure source: exception class name (workflow failures), `agent_reported`, `stale_queued_cleanup`, `workflow_start_failed`, `followup_delivery_failed`, `stale_run_reaped`; `unspecified` when unknown |
 | `error_message`    | `str`   | Error message (truncated to the **last** 500 chars — the root cause sits at the tail)                                                                                                                          |
 | `duration_seconds` | `float` | Time from creation to failure                                                                                                                                                                                  |
+
+### `task_run_cancelled_terminal`
+
+Captured once per DB transition to `CANCELLED`, by whichever component performs that transition. Every writer of the status is covered:
+
+| Writer                                                      | Cancellations it owns                                              | `cancel_source`                                     |
+| ----------------------------------------------------------- | ------------------------------------------------------------------ | --------------------------------------------------- |
+| `update_task_run_status` Temporal activity                  | Workflow-driven cancellations                                      | Read off `TaskRun.state`, `unspecified` when absent |
+| Facade run PATCH (`facade/api.py::update_task_run`)         | API, webhook and workflow-gone fallback cancellations              | Read off `TaskRun.state`, `unspecified` when absent |
+| `loop_runs.py::fire_loop` (`CANCEL_PREVIOUS` overlap)       | A run displaced by a newer fire of the same loop                   | `loop_overlap_cancel_previous`                      |
+| `loop_lifecycle.py` (loop pause, runs authored by the user) | In-flight loop runs cancelled on owner deactivation or org removal | `owner_deactivated` / `owner_removed_from_org`      |
+
+The loop paths bulk-update the rows and then signal `complete_task`, so the status activity that follows finds no transition left and skips its capture. They call `loop_service.capture_loop_runs_cancelled_terminal` instead, which is also why their property values are per-site literals rather than reads off `TaskRun.state`.
+
+Not to be confused with [`task_run_cancelled`](#task_run_cancelled-no-longer-emitted-by-the-process_task-workflow), a different event with a different shape: the `execute_sandbox` workflow emits it (for any origin product) when the workflow itself is cancelled, and `capture_relay_command_telemetry` emits it for PostHog AI relay turn-cancels, meaning "the agent's current turn was cancelled". Neither is keyed on the run reaching a terminal state. Additional properties:
+
+| Property           | Type    | Description                                                                                                                                                           |
+| ------------------ | ------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `cancel_reason`    | `str`   | Cancellation message. The activity and PATCH paths pass the run's message through (truncated to the **last** 500 chars), the loop paths use a fixed per-site sentence |
+| `cancel_source`    | `str`   | Cancellation origin, per the table above                                                                                                                              |
+| `duration_seconds` | `float` | Time from creation to cancellation                                                                                                                                    |
 
 ## Loop Fire Metrics
 
@@ -133,9 +155,10 @@ Tracked after sandbox and agent server are provisioned.
 | `used_snapshot` | `bool` | Whether a snapshot was used     |
 | `repository`    | `str`  | Repository in `org/repo` format |
 
-### `task_run_cancelled`
+### `task_run_cancelled` (no longer emitted by the `process_task` workflow)
 
-Tracked when the workflow is cancelled via `CancelledError`.
+`process_task/workflow.py` records **nothing** on `CancelledError`: the `update_task_run_status` activity owns the terminal capture on the DB transition and emits [`task_run_cancelled_terminal`](#task_run_cancelled_terminal). Unlike `task_run_failed`, a `track_workflow_event` call with the capture suppressed records no metrics and no logs either, so the call is gated out behind the `tasks-drop-cancelled-workflow-event` patch and only replays of pre-rollout histories still schedule it.
+The event name is still emitted by the `execute_sandbox` workflow (properties below) and by `capture_relay_command_telemetry` for PostHog AI relay turn-cancels.
 
 | Property     | Type  | Description                     |
 | ------------ | ----- | ------------------------------- |
