@@ -1511,6 +1511,23 @@ support_tickets: PostgresTable = PostgresTable(
             name="distinct_id", description="Distinct id of the person who opened the ticket."
         ),
         "status": StringDatabaseField(name="status", description="Ticket status, e.g. 'open', 'pending', 'closed'."),
+        "first_response_at": DateTimeDatabaseField(
+            name="first_response_at",
+            nullable=True,
+            description="When the support team or AI first replied, not counting a first message the team itself sent to open "
+            "the ticket; NULL if nobody has replied yet. Time to first response = first_response_at - created_at. For a ticket "
+            "seeded from an existing Slack thread the stamp comes from the backfilled reply history, so it sits at the moment "
+            "the ticket was created rather than at the real Slack reply time. Not set for tickets imported from another "
+            "helpdesk.",
+        ),
+        "resolved_at": DateTimeDatabaseField(
+            name="resolved_at",
+            nullable=True,
+            description="The latest time the ticket entered the resolved status: reopening clears it, resolving again overwrites "
+            "it. Resolution time = resolved_at - created_at. Current state rather than a resolution log, so it cannot count how "
+            "many tickets were resolved in a past period. Not backfilled for imported tickets, which can be resolved with a "
+            "NULL resolved_at.",
+        ),
         "priority": StringDatabaseField(
             name="priority", nullable=True, description="Ticket priority, e.g. 'low', 'high'."
         ),

@@ -156,6 +156,37 @@ class TestTicketMessageSignals(BaseTest):
         assert self.ticket.message_count == 0  # Not -1
         assert self.ticket.unread_customer_count == 0  # Not -1
 
+    @parameterized.expand(
+        [
+            # (name, message authors in order, index of the message expected in first_response_at)
+            ("customer_opens", ["customer", "team", "team"], 1),
+            ("team_opens", ["team", "team"], 1),
+            ("team_opens_then_customer_replies", ["team", "customer", "team"], 2),
+            ("no_team_reply", ["customer", "customer"], None),
+        ]
+    )
+    def test_first_response_at_stamps_first_team_reply_after_the_opening_message(
+        self, _mock_on_commit, _name, authors, expected_index
+    ):
+        messages = [
+            self._create_team_message(f"m{i}") if author == "team" else self._create_customer_message(f"m{i}")
+            for i, author in enumerate(authors)
+        ]
+
+        self.ticket.refresh_from_db()
+        expected = None if expected_index is None else messages[expected_index].created_at
+        assert self.ticket.first_response_at == expected
+
+    def test_first_response_at_counts_a_reply_after_a_soft_deleted_opening_message(self, mock_on_commit):
+        opening = self._create_customer_message("please help")
+        opening.deleted = True
+        opening.save()
+
+        reply = self._create_team_message("on it")
+
+        self.ticket.refresh_from_db()
+        assert self.ticket.first_response_at == reply.created_at
+
     def test_non_conversations_comment_ignored(self, mock_on_commit):
         # Comment for a different scope (e.g., recordings)
         Comment.objects.create(
@@ -188,6 +219,7 @@ class TestTicketMessageSignals(BaseTest):
         assert self.ticket.last_message_at is None  # Not updated
         assert self.ticket.last_message_text is None  # Not updated
         assert self.ticket.unread_customer_count == 0  # Not incremented
+        assert self.ticket.first_response_at is None  # Internal notes are not a response
 
     def test_private_message_does_not_affect_existing_last_message(self, mock_on_commit):
         """A private message sent after a public message should not change last_message_text."""

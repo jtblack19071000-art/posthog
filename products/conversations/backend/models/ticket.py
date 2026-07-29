@@ -1,6 +1,7 @@
 from typing import TYPE_CHECKING
 
 from django.db import models, transaction
+from django.utils import timezone
 
 from posthog.models.utils import UUIDTModel
 
@@ -8,6 +9,13 @@ from .constants import Channel, ChannelDetail, Priority, Status
 
 if TYPE_CHECKING:
     from posthog.models import Person
+
+
+def _extend_update_fields(save_kwargs: dict, field: str) -> None:
+    """Include a field set by save() in an update_fields-limited save."""
+    update_fields = save_kwargs.get("update_fields")
+    if update_fields is not None:
+        save_kwargs["update_fields"] = [*update_fields, field]
 
 
 class TicketManager(models.Manager):
@@ -36,6 +44,11 @@ class Ticket(UUIDTModel):
 
     # Dynamic attribute set by TicketViewSet._attach_persons_to_tickets for serialization
     person: "Person | None"
+
+    # Snapshot of status as last loaded / saved, used by save() to tell a real transition
+    # into or out of `resolved` from a save that just happens to touch a resolved ticket.
+    # Set in __init__/from_db/refresh_from_db; not a model field.
+    _status_at_load: str | None
 
     team = models.ForeignKey("posthog.Team", on_delete=models.CASCADE)
     ticket_number = models.PositiveIntegerField()
@@ -101,6 +114,15 @@ class Ticket(UUIDTModel):
 
     # SLA deadline — set via workflows, null means no SLA
     sla_due_at = models.DateTimeField(null=True, blank=True)
+
+    # Lifecycle timestamps, denormalized for support metrics (TTFR, resolution time).
+    # first_response_at: first customer-visible team/AI reply that isn't the message which opened
+    #   the ticket, stamped once by the message signal.
+    # resolved_at: latest time the ticket entered `resolved`, kept in step with status by save().
+    #   Cleared on reopen and re-stamped on the next resolve, so it reflects current state rather
+    #   than acting as a resolution log.
+    first_response_at = models.DateTimeField(null=True, blank=True)
+    resolved_at = models.DateTimeField(null=True, blank=True)
 
     # Snooze — when set, ticket is "on hold" until this time, then auto-reopened by wake task
     snoozed_until = models.DateTimeField(null=True, blank=True)
@@ -199,6 +221,61 @@ class Ticket(UUIDTModel):
                 name="posthog_con_zendesk_ticket_uniq",
             ),
         ]
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._status_at_load = None
+
+    @classmethod
+    def from_db(cls, db, field_names, values):
+        instance = super().from_db(db, field_names, values)
+        # A deferred load leaves the snapshot unset rather than triggering a refetch of status;
+        # save() then leaves resolved_at alone instead of guessing at a transition.
+        if "status" in field_names:
+            instance._status_at_load = instance.status
+        return instance
+
+    def refresh_from_db(self, *args, **kwargs) -> None:
+        # Refreshing replaces in-memory state with DB state, so the transition baseline has to
+        # follow, or the next save() would compare against a stale status.
+        super().refresh_from_db(*args, **kwargs)
+        self._status_at_load = self.status
+
+    def save(self, *args, **kwargs) -> None:
+        self._sync_resolved_at(kwargs)
+        super().save(*args, **kwargs)
+        self._status_at_load = self.status
+
+    def _sync_resolved_at(self, save_kwargs: dict) -> None:
+        """Keep resolved_at in step with the status this save writes.
+
+        Status is written from many places (agent UI, external/workflow API, GitHub issue sync,
+        snooze wake task) and all of them go through save(), so this is the one spot that can't
+        be forgotten.
+        """
+        update_fields = save_kwargs.get("update_fields")
+        if update_fields is not None and "status" not in update_fields:
+            # This save isn't writing status, so it has nothing to say about resolved_at. Acting
+            # on the in-memory status here would let a save about some other field clobber a
+            # resolve that landed after this instance was loaded.
+            return
+
+        if self.status != Status.RESOLVED:
+            # Cleared unconditionally rather than only when this instance saw the ticket as
+            # resolved: a stale instance can't see a resolved_at set since it was loaded, and
+            # writing a non-resolved status must never leave a resolution time behind.
+            self.resolved_at = None
+            _extend_update_fields(save_kwargs, "resolved_at")
+            return
+
+        # Stamp on entry to resolved only, so re-asserting `resolved` keeps the original time.
+        # Rows that reached `resolved` without save() (the Zendesk import writes them with
+        # bulk_create) keep a NULL stamp rather than being back-dated to whenever a later save
+        # happened to touch them. UUIDTModel assigns pk in __init__, so _state.adding is the
+        # only new-row signal.
+        if self._state.adding or self._status_at_load != Status.RESOLVED:
+            self.resolved_at = timezone.now()
+            _extend_update_fields(save_kwargs, "resolved_at")
 
     def __str__(self):
         return f"Ticket {self.id} - {self.widget_session_id[:8]}..."
