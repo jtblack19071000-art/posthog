@@ -369,6 +369,10 @@ class FunnelEventQuery(DataWarehouseSchemaMixin):
                 child_exprs.append(self._build_step_query(child, table_entity))
             if step_entity.operator == FilterLogicalOperator.OR_:
                 event_expr = ast.Or(exprs=child_exprs)
+            else:
+                raise ValidationError(
+                    f"Funnel step event groups only support the OR operator, got {step_entity.operator}"
+                )
         elif step_entity.event is None:
             # all events
             if isinstance(table_entity, FunnelsDataWarehouseNode):
@@ -481,7 +485,12 @@ class FunnelEventQuery(DataWarehouseSchemaMixin):
         elif breakdownType == "data_warehouse":
             return get_breakdown_expr(breakdown, None)
         else:
-            raise ValidationError(detail=f"Unsupported breakdown type: {breakdownType}")
+            raise ValidationError(
+                detail=(
+                    f'"{breakdownType}" is not a supported breakdown type for funnels. '
+                    "Remove the breakdown or pick a different property to continue."
+                )
+            )
 
     def _query_has_array_breakdown(self) -> bool:
         breakdown, breakdownType = self.context.breakdown, self.context.breakdownType

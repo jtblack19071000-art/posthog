@@ -15,9 +15,12 @@ import structlog
 from dateutil import parser
 from structlog.types import FilteringBoundLogger
 
+from posthog.temporal.common.errors import NonReportableError
+
 from products.warehouse_sources.backend.temporal.data_imports.pipelines.pipeline.consts import PARTITION_KEY
 from products.warehouse_sources.backend.temporal.data_imports.pipelines.pipeline.utils import (
     NULL_NUMERICAL_PARTITION,
+    BillingLimitsWillBeReachedException,
     SchemaColumnTypeChangedException,
     _get_max_decimal_type,
     _to_list_array,
@@ -87,6 +90,24 @@ def test_table_from_py_list_numeric_column_with_non_numeric_value_raises_named_e
     assert "revenue" in message
     assert "N/A" in message
     assert "<blank>" in message
+
+
+def test_table_from_py_list_numeric_column_coerces_numeric_string_values():
+    # Numeric columns whose cells arrive as numeric strings (common with JSON-based sources
+    # such as Mixpanel, where a property flips between 570 and "570") must coerce, not fail
+    # the whole sync. Blank cells become null; genuinely non-numeric text still raises.
+    table = table_from_py_list(
+        [{"column": 1.5}, {"column": "570"}, {"column": "  42  "}, {"column": ""}, {"column": None}]
+    )
+
+    assert pa.types.is_decimal(table.schema.field("column").type)
+    assert table.column("column").to_pylist() == [
+        decimal.Decimal("1.5"),
+        decimal.Decimal("570"),
+        decimal.Decimal("42"),
+        None,
+        None,
+    ]
 
 
 @pytest.mark.parametrize(
@@ -761,6 +782,9 @@ def test_evolve_pyarrow_schema_whole_valued_floats_cast_into_stored_integer_colu
         (pa.bool_(), pa.array(["true", "processed"], type=pa.string())),
         # A value that overflows the stored decimal precision (Cannot convert ... overflow).
         (pa.decimal128(3, 1), pa.array([1.0, 999999999.0], type=pa.float64())),
+        # A cast pyarrow has no kernel for at all — raised as ArrowNotImplementedError, not
+        # ArrowInvalid (a binary column now arriving where a numeric one is stored).
+        (pa.float64(), pa.array([b"\x01", b"\x02"], type=pa.binary())),
     ],
 )
 def test_evolve_pyarrow_schema_incompatible_cast_raises_actionable_error(
@@ -781,6 +805,45 @@ def test_evolve_pyarrow_schema_incompatible_cast_raises_actionable_error(
 
     with pytest.raises(SchemaColumnTypeChangedException, match="Source column type changed"):
         evolve_pyarrow_schema(arrow_table, delta_schema)
+
+
+@pytest.mark.parametrize(
+    "incoming_column, expected_values",
+    [
+        # Batch with values: a SQL TIME arrives as a Python timedelta and infers as duration.
+        (
+            pa.array([datetime.timedelta(hours=1), datetime.timedelta(hours=2, minutes=30)], type=pa.duration("us")),
+            [3600.0, 9000.0],
+        ),
+        # All-null batch: keeps the source's declared time64, which used to fail to reconcile.
+        (pa.array([None, None], type=pa.time64("us")), [None, None]),
+        # Batch whose TIME values arrive typed as time64 rather than duration.
+        (pa.array([datetime.time(1, 0, 0), datetime.time(2, 30, 0)], type=pa.time64("us")), [3600.0, 9000.0]),
+    ],
+)
+def test_evolve_pyarrow_schema_time_columns_reconcile_to_stored_seconds(
+    incoming_column: pa.Array, expected_values: list[float | None]
+):
+    """A SQL TIME column oscillates between time64 (all-null batch) and duration (batch with
+    values, arriving as Python timedelta) across syncs. Both must normalize to the same float
+    seconds so they reconcile against a column already stored as double, instead of raising an
+    unretryable type-changed error on every all-null batch."""
+    arrow_table = pa.table(
+        {
+            "id": pa.array([1, 2], type=pa.int64()),
+            "redeem_time": incoming_column,
+        }
+    )
+    fields: list[pa.Field] = [
+        pa.field("id", pa.int64(), nullable=False),
+        pa.field("redeem_time", pa.float64(), nullable=True),
+    ]
+    delta_schema = deltalake.Schema.from_arrow(pa.schema(fields))
+
+    evolved_table = evolve_pyarrow_schema(arrow_table, delta_schema)
+
+    assert evolved_table.schema.field("redeem_time").type == pa.float64()
+    assert evolved_table.column("redeem_time").to_pylist() == expected_values
 
 
 def test_evolve_pyarrow_schema_with_struct_containing_datetime_and_decimal():
@@ -1457,3 +1520,9 @@ def test_append_partition_key_missing_column_buckets_into_fallback(
     partitioned_table, resolved_mode, _, _ = result
     assert resolved_mode == mode
     assert partitioned_table.column(PARTITION_KEY).to_pylist() == [expected, expected, expected]
+
+
+def test_billing_limit_exception_is_non_reportable_error():
+    # Subclassing NonReportableError is what keeps the intentional billing-limit halt out of
+    # error tracking (the activity interceptor re-raises these without capturing them).
+    assert issubclass(BillingLimitsWillBeReachedException, NonReportableError)
