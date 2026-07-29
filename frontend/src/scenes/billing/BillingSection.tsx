@@ -2,6 +2,7 @@ import './Billing.scss'
 
 import { useValues } from 'kea'
 import { router } from 'kea-router'
+import { useEffect } from 'react'
 
 import { LemonTabs } from '@posthog/lemon-ui'
 
@@ -27,12 +28,23 @@ const tabs: { key: BillingSectionId; label: string }[] = [
 
 export function BillingSection(): JSX.Element {
     const { location, searchParams } = useValues(router)
+    const { canAccessBilling, canViewUsageAndSpend, canOnlyViewUsageAndSpend } = useValues(billingLogic)
 
     const section = location.pathname.includes('spend')
         ? 'spend'
         : location.pathname.includes('usage')
           ? 'usage'
           : 'overview'
+
+    // View-only members have no access to the Overview tab, so send them to Usage instead.
+    // canOnlyViewUsageAndSpend is only true once org membership and flags are loaded, so admins never bounce.
+    useEffect(() => {
+        if (section === 'overview' && canOnlyViewUsageAndSpend) {
+            router.actions.replace(urls.organizationBillingSection('usage'))
+        }
+    }, [section, canOnlyViewUsageAndSpend])
+
+    const visibleTabs = tabs.filter((tab) => (tab.key === 'overview' ? canAccessBilling : canViewUsageAndSpend))
 
     const handleTabChange = (key: BillingSectionId): void => {
         const newUrl = urls.organizationBillingSection(key)
@@ -63,7 +75,7 @@ export function BillingSection(): JSX.Element {
 
     return (
         <div className="flex flex-col">
-            <LemonTabs activeKey={section} onChange={handleTabChange} tabs={tabs} />
+            {visibleTabs.length > 0 && <LemonTabs activeKey={section} onChange={handleTabChange} tabs={visibleTabs} />}
 
             {section === 'overview' && <Billing />}
             {section === 'usage' && <BillingUsage />}

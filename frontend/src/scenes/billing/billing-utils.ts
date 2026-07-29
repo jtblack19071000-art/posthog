@@ -450,6 +450,34 @@ export function canAccessBilling(membershipLevel: number | null | undefined, own
 }
 
 /**
+ * Returns the minimum membership level required for read-only access to the billing usage/spend tabs.
+ * The member-billing-usage-spend-read-access feature flag lowers it to Member, but owner-only-billing takes precedence.
+ */
+export function getMinimumUsageSpendReadAccessLevel(
+    memberUsageSpendReadAccess: boolean,
+    ownerOnlyBilling: boolean
+): OrganizationMembershipLevel {
+    if (ownerOnlyBilling) {
+        return OrganizationMembershipLevel.Owner
+    }
+    return memberUsageSpendReadAccess ? OrganizationMembershipLevel.Member : OrganizationMembershipLevel.Admin
+}
+
+/**
+ * Determines if the user can view the read-only billing usage/spend tabs based on their org membership level.
+ */
+export function canViewUsageAndSpend(
+    membershipLevel: number | null | undefined,
+    memberUsageSpendReadAccess: boolean,
+    ownerOnlyBilling: boolean
+): boolean {
+    if (!membershipLevel) {
+        return false
+    }
+    return membershipLevel >= getMinimumUsageSpendReadAccessLevel(memberUsageSpendReadAccess, ownerOnlyBilling)
+}
+
+/**
  * Synchronizes URL search parameters with billing filter state.
  * Returns the appropriate router action format for kea-router.
  * Only updates the URL if parameters have actually changed.

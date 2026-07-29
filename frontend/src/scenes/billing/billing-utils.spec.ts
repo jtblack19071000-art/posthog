@@ -10,6 +10,7 @@ import {
     buildUsageLimitApproachingMessage,
     buildUsageLimitExceededMessage,
     canAccessBilling,
+    canViewUsageAndSpend,
     convertAmountToUsage,
     convertLargeNumberToWords,
     convertUsageToAmount,
@@ -17,6 +18,7 @@ import {
     formatProductNames,
     formatWithDecimals,
     getMinimumBillingAccessLevel,
+    getMinimumUsageSpendReadAccessLevel,
     getProration,
     getUsageLimitConsequence,
     projectUsage,
@@ -666,4 +668,36 @@ describe('canAccessBilling', () => {
     ])('returns $expected for level=$level, ownerOnly=$ownerOnly', ({ level, ownerOnly, expected }) => {
         expect(canAccessBilling(level, ownerOnly)).toBe(expected)
     })
+})
+
+describe('getMinimumUsageSpendReadAccessLevel', () => {
+    it.each([
+        { memberAccess: false, ownerOnly: false, expected: OrganizationMembershipLevel.Admin },
+        { memberAccess: true, ownerOnly: false, expected: OrganizationMembershipLevel.Member },
+        { memberAccess: false, ownerOnly: true, expected: OrganizationMembershipLevel.Owner },
+        // owner-only-billing wins over member-billing-usage-spend-read-access
+        { memberAccess: true, ownerOnly: true, expected: OrganizationMembershipLevel.Owner },
+    ])(
+        'returns $expected for memberAccess=$memberAccess, ownerOnly=$ownerOnly',
+        ({ memberAccess, ownerOnly, expected }) => {
+            expect(getMinimumUsageSpendReadAccessLevel(memberAccess, ownerOnly)).toBe(expected)
+        }
+    )
+})
+
+describe('canViewUsageAndSpend', () => {
+    it.each([
+        { level: OrganizationMembershipLevel.Member, memberAccess: true, ownerOnly: false, expected: true },
+        { level: OrganizationMembershipLevel.Member, memberAccess: true, ownerOnly: true, expected: false },
+        { level: OrganizationMembershipLevel.Member, memberAccess: false, ownerOnly: false, expected: false },
+        { level: OrganizationMembershipLevel.Admin, memberAccess: false, ownerOnly: false, expected: true },
+        { level: OrganizationMembershipLevel.Admin, memberAccess: true, ownerOnly: true, expected: false },
+        { level: OrganizationMembershipLevel.Owner, memberAccess: false, ownerOnly: true, expected: true },
+        { level: null, memberAccess: true, ownerOnly: false, expected: false },
+    ])(
+        'returns $expected for level=$level, memberAccess=$memberAccess, ownerOnly=$ownerOnly',
+        ({ level, memberAccess, ownerOnly, expected }) => {
+            expect(canViewUsageAndSpend(level, memberAccess, ownerOnly)).toBe(expected)
+        }
+    )
 })
