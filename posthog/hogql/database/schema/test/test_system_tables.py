@@ -1,3 +1,4 @@
+import json
 import uuid
 from typing import TYPE_CHECKING
 
@@ -34,7 +35,7 @@ from products.business_knowledge.backend.models.constants import SourceStatus, S
 from products.cdp.backend.models.hog_functions.hog_function import HogFunction
 from products.cohorts.backend.models.calculation_history import CohortCalculationHistory
 from products.cohorts.backend.models.cohort import Cohort
-from products.conversations.backend.models import Ticket
+from products.conversations.backend.models import Ticket, TicketAssignment
 from products.dashboards.backend.models.dashboard import Dashboard
 from products.dashboards.backend.models.dashboard_tile import DashboardTile
 from products.data_modeling.backend.facade.models import DataModelingJob, DataWarehouseSavedQuery
@@ -55,6 +56,8 @@ from products.warehouse_sources.backend.facade.models import (
     ExternalDataSource,
 )
 from products.workflows.backend.models.hog_flow.hog_flow import HogFlow
+
+from ee.models.rbac.role import Role
 
 if TYPE_CHECKING:
     from products.customer_analytics.backend.models.account import Account
@@ -103,6 +106,11 @@ TEAM_ID_FILTER_PATTERNS = {
     "_account_tagged_items": "system__accounts.team_id",
     "_account_custom_property_values": "system__accounts.team_id",
     "_account_custom_property_values_history": "system__accounts.team_id",
+    # Ticket side tables without team_id; isolation is enforced via a ticket_id IN
+    # system.support_tickets predicate (roles resolve through that in turn)
+    "support_ticket_tags": "system__support_tickets.team_id",
+    "support_ticket_assignments": "system__support_tickets.team_id",
+    "support_ticket_roles": "system__support_tickets.team_id",
 }
 
 
@@ -547,6 +555,22 @@ def _create_session_recording_playlist(team: Team, label: str):
     return SessionRecordingPlaylist.objects.create(team=team, name=f"playlist_{label}", type="collection")
 
 
+def _create_support_ticket_tag(team: Team, label: str):
+    ticket = _create_support_ticket(team, f"tagged_{label}")
+    tag, _ = Tag.objects.get_or_create(name=f"tag_{label}", team_id=team.id)
+    return ticket.tagged_items.create(tag=tag)
+
+
+def _create_support_ticket_assignment(team: Team, label: str):
+    ticket = _create_support_ticket(team, f"assigned_{label}")
+    role = Role.objects.create(name=f"role_{label}", organization=team.organization)
+    return TicketAssignment.objects.create(ticket=ticket, role=role)
+
+
+def _create_support_ticket_role(team: Team, label: str):
+    return _create_support_ticket_assignment(team, f"role_{label}").role
+
+
 def _create_support_ticket(team: Team, label: str) -> Ticket:
     return Ticket.objects.create_with_number(
         team=team,
@@ -716,6 +740,9 @@ SYSTEM_TABLE_FACTORIES = [
     ("session_recordings", _create_session_recording),
     ("source_schemas", _create_source_schema),
     ("support_tickets", _create_support_ticket),
+    ("support_ticket_tags", _create_support_ticket_tag),
+    ("support_ticket_assignments", _create_support_ticket_assignment),
+    ("support_ticket_roles", _create_support_ticket_role),
     ("surveys", _create_survey),
     ("tags", _create_tag),
     ("task_runs", _create_task_run),
@@ -893,6 +920,181 @@ class TestSystemTablesNotebookMarkdown(NonAtomicBaseTest):
         rows = {row[0]: row[1] for row in response.results}
 
         assert rows == {"mdnote": markdown_source, "legacy": None, "empty": None}
+
+
+class TestSystemSupportTicketsNewColumns(NonAtomicBaseTest):
+    """Read every column this table newly exposes back out through the federated read, so a
+    column whose Postgres type doesn't survive the ClickHouse `postgresql()` mapping (a
+    tri-state boolean flattened to false, say) fails here and not in a customer's query."""
+
+    CLASS_DATA_LEVEL_SETUP = False
+
+    COLUMNS = ["identity_verified", "snoozed_until", "organization_id", "organization_id_source", "ai_triage"]
+
+    def test_new_columns_read_back(self):
+        populated = Ticket.objects.create_with_number(
+            team=self.team,
+            channel_source="widget",
+            widget_session_id="session_populated",
+            distinct_id="user_populated",
+            status="new",
+            identity_verified=True,
+            snoozed_until=timezone.now(),
+            organization_id="org_1",
+            organization_id_source="person",
+            ai_triage={"routing": "billing"},
+        )
+        empty = Ticket.objects.create_with_number(
+            team=self.team,
+            channel_source="widget",
+            widget_session_id="session_empty",
+            distinct_id="user_empty",
+            status="new",
+        )
+
+        response = execute_hogql_query(
+            f"SELECT id, {', '.join(self.COLUMNS)} FROM system.support_tickets",
+            team=self.team,
+            user=self.user,
+        )
+        rows = {str(row[0]): dict(zip(self.COLUMNS, row[1:])) for row in response.results}
+
+        populated_row = rows[str(populated.id)]
+        assert populated_row["identity_verified"] == 1
+        assert populated_row["snoozed_until"] is not None
+        assert populated_row["organization_id"] == "org_1"
+        assert populated_row["organization_id_source"] == "person"
+        assert json.loads(populated_row["ai_triage"]) == {"routing": "billing"}
+
+        empty_row = rows[str(empty.id)]
+        assert empty_row["identity_verified"] is None
+        assert empty_row["snoozed_until"] is None
+        assert empty_row["organization_id"] is None
+        assert json.loads(empty_row["ai_triage"]) == {}
+
+
+class TestSystemSupportTicketsLazyJoins(NonAtomicBaseTest):
+    """Verify the `support_tickets.tags.names` and `support_tickets.assignee` lazy joins, which
+    read the ticket's tags and assignee from their side tables at query time."""
+
+    CLASS_DATA_LEVEL_SETUP = False
+
+    def setUp(self):
+        super().setUp()
+        other_org = Organization.objects.create(name="other_org")
+        other_project = Project.objects.create(id=Team.objects.increment_id_sequence(), organization=other_org)
+        self.other_team = Team.objects.create(id=other_project.id, project=other_project, organization=other_org)
+        self.other_org = other_org
+
+    def _ticket(self, label: str, team: Team, tags: tuple = (), role=None, user=None, status: str = "open") -> Ticket:
+        ticket = Ticket.objects.create_with_number(
+            team=team,
+            channel_source="widget",
+            widget_session_id=f"session_{label}",
+            distinct_id=f"user_{label}",
+            status=status,
+        )
+        for name in tags:
+            tag, _ = Tag.objects.get_or_create(name=name, team_id=team.id)
+            ticket.tagged_items.create(tag=tag)
+        if role is not None or user is not None:
+            TicketAssignment.objects.create(ticket=ticket, role=role, user=user)
+        return ticket
+
+    def test_tags_lazy_join_returns_sorted_names(self):
+        tagged = self._ticket("tagged", self.team, tags=("urgent", "billing"))
+        untagged = self._ticket("untagged", self.team)
+
+        response = execute_hogql_query(
+            "SELECT id, tags.names FROM system.support_tickets",
+            team=self.team,
+            user=self.user,
+        )
+        rows_by_id = {str(row[0]): row[1] for row in response.results}
+
+        assert rows_by_id[str(tagged.id)] == ["billing", "urgent"]
+        assert rows_by_id[str(untagged.id)] == []
+
+    def test_assignee_lazy_join_resolves_user_role_and_role_name(self):
+        role = Role.objects.create(name="Team Support", organization=self.organization)
+        by_role = self._ticket("by_role", self.team, role=role)
+        by_user = self._ticket("by_user", self.team, user=self.user)
+        unassigned = self._ticket("unassigned", self.team)
+
+        response = execute_hogql_query(
+            "SELECT id, assignee.user_id, assignee.role_id, assignee.role_name FROM system.support_tickets",
+            team=self.team,
+            user=self.user,
+        )
+        rows_by_id = {str(row[0]): row[1:] for row in response.results}
+
+        assert rows_by_id[str(by_role.id)] == (None, role.id, "Team Support")
+        assert rows_by_id[str(by_user.id)][0] == self.user.id
+        assert rows_by_id[str(by_user.id)][2] is None
+        assert rows_by_id[str(unassigned.id)] == (None, None, None)
+
+    def test_lazy_join_fields_filter_in_where(self):
+        role = Role.objects.create(name="Team Support", organization=self.organization)
+        other_role = Role.objects.create(name="Team Growth", organization=self.organization)
+        match = self._ticket("match", self.team, tags=("support_needs_triage",), role=role)
+        self._ticket("excluded_tag", self.team, tags=("support_needs_triage", "community"), role=role)
+        self._ticket("wrong_role", self.team, tags=("support_needs_triage",), role=other_role)
+        self._ticket("wrong_status", self.team, tags=("support_needs_triage",), role=role, status="closed")
+        self._ticket("no_matching_tag", self.team, tags=("billing",), role=role)
+
+        response = execute_hogql_query(
+            """
+            SELECT ticket_number
+            FROM system.support_tickets
+            WHERE status IN ('new', 'open', 'on_hold')
+              AND hasAny(tags.names, ['support_needs_triage', 'support_sme_analytics'])
+              AND NOT has(tags.names, 'community')
+              AND assignee.role_name = 'Team Support'
+            """,
+            team=self.team,
+            user=self.user,
+        )
+
+        assert {row[0] for row in response.results} == {match.ticket_number}
+
+    def test_tagged_items_read_is_filtered_to_tickets(self):
+        db = Database.create_for(team=self.team, user=self.user)
+        context = HogQLContext(team_id=self.team.pk, enable_select_queries=True, database=db)
+        query, _ = prepare_and_print_ast(
+            parse_select("SELECT id, tags.names FROM system.support_tickets"), context, dialect="clickhouse"
+        )
+
+        # ClickHouse pushes this single-column predicate down to Postgres; the ticket_id IN (...)
+        # scoping is a subquery it cannot push, so without this the federated read streams every
+        # tag link in the instance across the wire.
+        assert "isNotNull(tti.ticket_id)" in query
+
+    def test_lazy_joins_isolated_per_team(self):
+        other_role = Role.objects.create(name="Their Team", organization=self.other_org)
+        theirs = self._ticket("theirs", self.other_team, tags=("billing",), role=other_role)
+        ours = self._ticket("ours", self.team, tags=("billing",))
+
+        response = execute_hogql_query(
+            "SELECT id, tags.names, assignee.role_name FROM system.support_tickets",
+            team=self.team,
+            user=self.user,
+        )
+        ids = {str(row[0]) for row in response.results}
+
+        assert str(ours.id) in ids
+        assert str(theirs.id) not in ids
+
+        for table, column in (
+            ("support_ticket_tags", "ticket_id"),
+            ("support_ticket_assignments", "ticket_id"),
+        ):
+            rows = execute_hogql_query(f"SELECT {column} FROM system.{table}", team=self.team, user=self.user).results
+            assert str(theirs.id) not in {str(row[0]) for row in rows}
+
+        role_names = execute_hogql_query(
+            "SELECT name FROM system.support_ticket_roles", team=self.team, user=self.user
+        ).results
+        assert "Their Team" not in {row[0] for row in role_names}
 
 
 class TestSystemAccountsLazyJoins(NonAtomicBaseTest):
