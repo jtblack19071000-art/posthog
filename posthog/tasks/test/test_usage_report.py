@@ -6064,12 +6064,26 @@ class TestQuerySplitting(ClickhouseDestroyTablesMixin, ClickhouseTestMixin, Test
                 "$ai_span_id": "unsponsored-span",
             },
         )
+        for evaluation_run_id in ("evaluation-run-0", "evaluation-run-0", "evaluation-run-1"):
+            _create_event(
+                event="$ai_evaluation",
+                team=self.team,
+                distinct_id="gateway-user",
+                timestamp=self.begin + relativedelta(hours=4),
+                properties={
+                    "$ai_gateway_verified": True,
+                    "$ai_gateway_relay": True,
+                    "$ai_trace_id": trace_id,
+                    "$ai_evaluation_id": "imported-evaluator-0",
+                    "$ai_evaluation_run_id": evaluation_run_id,
+                },
+            )
         flush_persons_and_events()
 
         self.assertEqual(
             ai_count(),
-            baseline_count + 4,
-            "one overage, two span replays, and one unmatched span stay billable",
+            baseline_count + 5,
+            "one overage, two span replays, one evaluation replay, and one unmatched span stay billable",
         )
 
     def test_gateway_sponsorship_allowance_is_shared_across_adjacent_periods(self) -> None:
@@ -6265,7 +6279,7 @@ class TestQuerySplitting(ClickhouseDestroyTablesMixin, ClickhouseTestMixin, Test
                         "$ai_gateway_verified": True,
                         "$ai_gateway_relay": True,
                         "$ai_trace_id": trace_id,
-                        "$ai_span_id": f"{event}-{index}",
+                        ("$ai_evaluation_run_id" if event == "$ai_evaluation" else "$ai_span_id"): f"{event}-{index}",
                     },
                 )
         flush_persons_and_events()
