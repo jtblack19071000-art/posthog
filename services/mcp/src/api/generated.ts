@@ -1914,6 +1914,11 @@ export namespace Schemas {
       hideAggregation?: boolean | null;
     }
 
+    export interface ActivateRequest {
+      /** Prompt config id to activate for its label. */
+      config_id: string;
+    }
+
     export interface ActivateVersionRequest {
       /** Version number to activate. Must reference an existing version of this app. */
       version_number: number;
@@ -14208,6 +14213,69 @@ export namespace Schemas {
       StoppedEarly: 'stopped_early',
       Invalid: 'invalid',
     } as const;
+
+    /**
+     * * `boolean` - boolean
+     * * `number` - number
+     * * `string` - string
+     */
+    export type OutputFieldTypeEnum = typeof OutputFieldTypeEnum[keyof typeof OutputFieldTypeEnum];
+
+
+    export const OutputFieldTypeEnum = {
+      Boolean: 'boolean',
+      Number: 'number',
+      String: 'string',
+    } as const;
+
+    export interface OutputField {
+      /**
+         * Output key, e.g. ai_pilled. Lowercase, starts with a letter, letters/digits/underscore only.
+         * @pattern ^[a-z][a-z0-9_]*$
+         */
+      key: string;
+      /** Value type the LLM must return for this key.
+       *
+       * * `boolean` - boolean
+       * * `number` - number
+       * * `string` - string */
+      type: OutputFieldTypeEnum;
+      /** Shown to the LLM to describe what this key means. */
+      description?: string;
+    }
+
+    export interface ConfigVersion {
+      /** Prompt config row id. */
+      id: string;
+      /** Label this config computes, e.g. ai_pilled. */
+      name: string;
+      /** Server-assigned version identity, e.g. v3. */
+      version: string;
+      /** System prompt; {email} is replaced with the signup email domain at runtime. */
+      prompt_text: string;
+      /** Gateway model id this version was authored against. */
+      model: string;
+      /** Dotted paths into the archived Harmonic payload fed to the prompt, e.g. funding.fundingStage. Restricted to the allow-list served by GET /input_fields/, because every selected value reaches the LLM and is then stored on the result indefinitely. */
+      input_fields: string[];
+      /** Output schema: list of {key, type, description}. type is 'boolean', 'number', or 'string'. This is the classifier's entire output contract - the label is a human name and is never an output key, so renaming a label changes nothing about what a version computes. Keys must match ^[a-z][a-z0-9_]*$, be unique, and not be 'meta' or 'inputs'. */
+      output_fields: OutputField[];
+      /** Whether the batch runner currently computes this version. */
+      is_active: boolean;
+      /**
+         * Email of the staff user who created this version, or null for system-seeded rows.
+         * @nullable
+         */
+      readonly created_by_email: string | null;
+      /** When this version was created. */
+      created_at: string;
+      /** Whether any EnrichmentLabelResult rows reference this version. Informational only: the API never edits a version's content in place, it only creates a new one, so this doesn't gate anything. The label name is not part of a version's content and can always be renamed. */
+      readonly has_results: boolean;
+    }
+
+    export interface ConfigListResponse {
+      /** Versions for the requested label, newest first. */
+      results: ConfigVersion[];
+    }
 
     /**
      * * `posthog_code` - posthog_code
@@ -32146,6 +32214,16 @@ export namespace Schemas {
       readonly updated: number;
     }
 
+    export interface GatewayModel {
+      /** Gateway model id, usable as `model` on run/save. */
+      id: string;
+    }
+
+    export interface GatewayModelListResponse {
+      /** Models the gateway currently lists (cached for 5 minutes), or empty if it is unreachable - there is no curated mirror, since one goes stale silently. */
+      results: GatewayModel[];
+    }
+
     /**
      * * `last_n_days` - last_n_days
      * * `since_last_run` - since_last_run
@@ -36233,6 +36311,52 @@ export namespace Schemas {
       samples: IngestionWarningV2Sample[];
     }
 
+    export interface InputField {
+      /** Dotted path into the archived Harmonic payload, e.g. website.url. */
+      value: string;
+      /** Human-readable name for the path. */
+      label: string;
+      /** Shape of the value at this path, e.g. Text, Number, Date, List. */
+      type: string;
+    }
+
+    export interface InputFieldListResponse {
+      /** Every payload path a config may select, in display order. Anything outside this list is rejected on run and save. */
+      results: InputField[];
+    }
+
+    /**
+     * * `name` - name
+     * * `description` - description
+     * * `website.url` - website.url
+     * * `companyType` - companyType
+     * * `headcount` - headcount
+     * * `tagsV2` - tagsV2
+     * * `funding.fundingStage` - funding.fundingStage
+     * * `funding.fundingTotal` - funding.fundingTotal
+     * * `funding.lastFundingAt` - funding.lastFundingAt
+     * * `funding.investors` - funding.investors
+     * * `location.country` - location.country
+     * * `foundingDate.date` - foundingDate.date
+     */
+    export type InputFieldsEnum = typeof InputFieldsEnum[keyof typeof InputFieldsEnum];
+
+
+    export const InputFieldsEnum = {
+      Name: 'name',
+      Description: 'description',
+      Websiteurl: 'website.url',
+      CompanyType: 'companyType',
+      Headcount: 'headcount',
+      TagsV2: 'tagsV2',
+      FundingfundingStage: 'funding.fundingStage',
+      FundingfundingTotal: 'funding.fundingTotal',
+      FundinglastFundingAt: 'funding.lastFundingAt',
+      Fundinginvestors: 'funding.investors',
+      Locationcountry: 'location.country',
+      FoundingDatedate: 'foundingDate.date',
+    } as const;
+
     export interface InsightBulkDeleteRequest {
       /**
          * Insight IDs to soft-delete (or restore). At most 1000 ids per request. Soft-deleted insights can be brought back via the bulk_restore endpoint.
@@ -37516,6 +37640,23 @@ export namespace Schemas {
          * @nullable
          */
       max_tags?: number | null;
+    }
+
+    export interface LabelSummary {
+      /** Label name computed by one or more prompt config versions. */
+      label: string;
+      /** Number of prompt config versions saved for this label. */
+      version_count: number;
+      /**
+         * Version string the batch runner currently computes for this label, or null.
+         * @nullable
+         */
+      active_version: string | null;
+    }
+
+    export interface LabelListResponse {
+      /** Distinct labels, alphabetical. */
+      results: LabelSummary[];
     }
 
     /**
@@ -59818,6 +59959,16 @@ export namespace Schemas {
       run_id?: string | null;
     }
 
+    export interface RenameRequest {
+      /** Any config of the label to rename. */
+      config_id: string;
+      /**
+         * New label name. A label is shared by every version of it, so this renames them all. It changes nothing about what the classifier does: the output contract is output_fields.
+         * @maxLength 128
+         */
+      label: string;
+    }
+
     export interface ReorderTilesRequest {
       /**
          * Array of tile IDs in the desired display order (top to bottom, left to right).
@@ -61014,6 +61165,33 @@ export namespace Schemas {
       readonly created_at: string;
     }
 
+    export interface RunRequest {
+      /**
+         * Label this config computes, e.g. ai_pilled. Need not already exist - run classifies against an in-memory config only and persists nothing.
+         * @maxLength 128
+         */
+      label: string;
+      /** System prompt; {email} is replaced with the signup email domain at runtime. */
+      prompt_text: string;
+      /**
+         * Gateway model to classify with, routed through the LLM gateway. See GET /models/ for what it serves.
+         * @maxLength 128
+         */
+      model: string;
+      /** Dotted paths into the archived Harmonic payload fed to the prompt, e.g. funding.fundingStage. Restricted to the allow-list served by GET /input_fields/, because every selected value reaches the LLM and is then stored on the result indefinitely. */
+      input_fields?: InputFieldsEnum[];
+      /** Output schema: list of {key, type, description}. type is 'boolean', 'number', or 'string'. This is the classifier's entire output contract - the label is a human name and is never an output key, so renaming a label changes nothing about what a version computes. Keys must match ^[a-z][a-z0-9_]*$, be unique, and not be 'meta' or 'inputs'. */
+      output_fields: OutputField[];
+      /**
+         * Number of rows to classify (1-100) from recent archived orgs. Each sampled row costs one LLM call, so keep this bounded during iteration.
+         * @minimum 1
+         * @maximum 100
+         */
+      sample?: number;
+      /** Optional case-insensitive substring filter on the archived company or organization name. */
+      contains?: string;
+    }
+
     export interface RunWidgetsResponse {
       /** Per-tile widget run results. */
       results: DashboardWidgetRunResult[];
@@ -61316,6 +61494,25 @@ export namespace Schemas {
       initial_permission_mode?: InitialPermissionModeEnum;
       /** Bind a brand-new sandbox conversation to an existing Task so the first message resumes that Task's run. Honored only when this request creates the conversation row; ignored for an already-existing conversation. */
       task_id?: string;
+    }
+
+    export interface SaveRequest {
+      /**
+         * Label this config computes, e.g. ai_pilled.
+         * @maxLength 128
+         */
+      label: string;
+      /** System prompt; {email} is replaced with the signup email domain at runtime. */
+      prompt_text: string;
+      /**
+         * Gateway model to classify with, routed through the LLM gateway. See GET /models/ for what it serves.
+         * @maxLength 128
+         */
+      model: string;
+      /** Dotted paths into the archived Harmonic payload fed to the prompt, e.g. funding.fundingStage. Restricted to the allow-list served by GET /input_fields/, because every selected value reaches the LLM and is then stored on the result indefinitely. */
+      input_fields?: InputFieldsEnum[];
+      /** Output schema: list of {key, type, description}. type is 'boolean', 'number', or 'string'. This is the classifier's entire output contract - the label is a human name and is never an output key, so renaming a label changes nothing about what a version computes. Keys must match ^[a-z][a-z0-9_]*$, be unique, and not be 'meta' or 'inputs'. */
+      output_fields: OutputField[];
     }
 
     export interface SavedHeatmapListResponse {
@@ -72625,6 +72822,26 @@ export namespace Schemas {
      */
     search: string;
     };
+
+    export type GrowthScoreLabConfigsRetrieveParams = {
+    /**
+     * Label name to list prompt config versions for.
+     * @minLength 1
+     */
+    label: string;
+    };
+
+    export type GrowthScoreLabRunCreateParams = {
+    format?: GrowthScoreLabRunCreateFormat;
+    };
+
+    export type GrowthScoreLabRunCreateFormat = typeof GrowthScoreLabRunCreateFormat[keyof typeof GrowthScoreLabRunCreateFormat];
+
+
+    export const GrowthScoreLabRunCreateFormat = {
+      Json: 'json',
+      Ndjson: 'ndjson',
+    } as const;
 
     export type LlmAnalyticsPersonalSpendListParams = {
     /**
