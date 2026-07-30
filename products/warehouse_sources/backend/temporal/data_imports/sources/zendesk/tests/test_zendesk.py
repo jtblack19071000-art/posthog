@@ -217,6 +217,16 @@ class TestZendeskIncrementalEndpointPaginator:
         # next_page is a full URL carrying its own query string, so existing params are cleared.
         assert req.params == {}
 
+    def test_raises_when_next_page_does_not_advance(self) -> None:
+        # A repeated next_page is the time-based export stalling; it must raise, not loop forever.
+        p = ZendeskIncrementalEndpointPaginator()
+        stalled = {"end_of_stream": False, "next_page": "https://x.zendesk.com/next?start_time=1718485289"}
+
+        p.update_state(_make_response(stalled))
+
+        with pytest.raises(ValueError, match="same next_page twice"):
+            p.update_state(_make_response(stalled))
+
     @pytest.mark.parametrize(
         "body",
         [

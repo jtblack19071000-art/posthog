@@ -328,11 +328,18 @@ class RESTClient:
                 paginator.set_resume_state(initial_paginator_state)
             paginator.init_request(request)
 
+        # Set once a request in this walk has succeeded; changes how a later 401 is read.
+        auth_established = False
+
         while True:
             try:
-                response, body = self._send_request(request, hooks, body_check=malformed_check)
+                response, body = self._send_request(
+                    request, hooks, body_check=malformed_check, auth_established=auth_established
+                )
             except IgnoreResponseException:
                 break
+
+            auth_established = True
 
             data = self._extract_response(
                 body, data_selector, required=data_selector_required, empty_body_ok=data_selector_empty_ok
@@ -357,7 +364,11 @@ class RESTClient:
         reraise=True,
     )
     def _send_request(
-        self, request: Request, hooks: Hooks, body_check: Optional[Callable[[Any], None]] = None
+        self,
+        request: Request,
+        hooks: Hooks,
+        body_check: Optional[Callable[[Any], None]] = None,
+        auth_established: bool = False,
     ) -> tuple[Response, Any]:
         prepared = self.session.prepare_request(request)
         # Fail loud on a pagination/resume URL that points off the expected host before the
@@ -414,6 +425,17 @@ class RESTClient:
                 self._redact(f"HTTP {response.status_code} for {_safe_url(response.url)}"),
                 retry_after=_parse_retry_after(response),
             )
+
+        # A 401 before anything has authenticated is a bad credential, and stays fail-fast below.
+        # A 401 after the same credential was accepted is the auth tier rejecting one request
+        # mid-stream, where aborting throws away a long paginated export.
+        if response.status_code == 401 and auth_established:
+            try:
+                response.raise_for_status()
+            except HTTPError as e:
+                # Keep raise_for_status's wording — once retries are spent, the schema pause and
+                # friendly message in `update_external_data_job_model` select on it by substring.
+                raise RESTClientRetryableError(self._redact(str(e))) from None
 
         response_hooks = hooks.get("response", [])
         if response_hooks:

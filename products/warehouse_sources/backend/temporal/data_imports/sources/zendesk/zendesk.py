@@ -400,9 +400,14 @@ class ZendeskCursorIncrementalPaginator(BasePaginator):
 
 
 class ZendeskIncrementalEndpointPaginator(BasePaginator):
+    def __init__(self) -> None:
+        super().__init__()
+        self._next_page: Optional[str] = None
+
     def update_state(self, response: Response, data: Optional[list[Any]] = None) -> None:
         res = response.json()
 
+        current_page = self._next_page
         self._next_page = None
 
         if not res:
@@ -422,6 +427,15 @@ class ZendeskIncrementalEndpointPaginator(BasePaginator):
         next_page = res.get("next_page")
         if not next_page:
             raise ValueError("Zendesk incremental export returned end_of_stream=False without a next_page")
+
+        # No cursor export exists for these endpoints (see the `tickets` resource above), so a
+        # timestamp shared by more records than one page holds pins `start_time` and re-fetches
+        # the same page forever.
+        if next_page == current_page:
+            raise ValueError(
+                "Zendesk incremental export returned the same next_page twice: pagination is stalled on a "
+                "timestamp shared by more records than one page can hold"
+            )
 
         self._next_page = next_page
         self._has_next_page = True
